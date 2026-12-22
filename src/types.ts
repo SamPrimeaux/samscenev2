@@ -299,7 +299,10 @@ export type TransitionType = 'glide' | 'dolly' | 'orbit' | 'crane' | 'cut';
 
 export type AtmosphereMoodId = 'studio' | 'sunset' | 'twilight' | 'noir' | 'dawn';
 
-export type SceneryPropType = 'pine' | 'boulders' | 'lantern' | 'arch';
+export type SceneryPropType =
+  | 'cube' | 'sphere' | 'cylinder' | 'cone' | 'plane' | 'torus'
+  | 'pyramid' | 'icosahedron' | 'dodecahedron' | 'torus-knot'
+  | 'pine' | 'boulders' | 'lantern' | 'arch';
 
 export type PlacedItemKind =
   | SceneryPropType
@@ -446,6 +449,13 @@ export interface IngestProgressState {
   completed: number;
   total: number;
 }
+
+export interface StudioImportReport {
+  total: number;
+  succeeded: string[];
+  failed: Array<{ name: string; reason: string }>;
+}
+
 
 export interface StudioMediaAsset {
   id: string;
@@ -616,6 +626,8 @@ export interface SamSceneProjectManifest {
   };
   sceneryItems: SerializedSceneryItem[];
   savedImages: DroppedImageAsset[];
+  /** Independent CoPro tracks and scene / media timing edits. Project-owned, never a renderer snapshot. */
+  coproTimeline?: string;
 }
 
 export interface IamSceneNode {

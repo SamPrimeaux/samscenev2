@@ -15,6 +15,7 @@ import {
   TRANSITION_OPTIONS,
   VOICE_OPTIONS,
 } from '../constants.ts';
+import { SHOWCASE_GLB_ASSETS } from './PrimeTechShowcase.ts';
 import type { PlaybackProgress } from '../services/audioEngine.ts';
 import type { SavedProjectSlot } from '../services/projectService.ts';
 import type {
@@ -30,12 +31,14 @@ import type {
   FinishId,
   ImportedAssetCategory,
   IngestProgressState,
+  StudioImportReport,
   MovieBeat,
   ProceduralPbrCategory,
   SamSceneProjectManifest,
   ScenePackResult,
   SceneryPropType,
   SelectedObjectDetails,
+  SerializedSceneryItem,
   SkyPresetId,
   SkySceneConfig,
   SkyTriggerMode,
@@ -48,7 +51,7 @@ import type {
   VoiceName,
 } from '../types.ts';
 
-type SideTab = 'sam' | 'scenery' | 'materials' | 'lighting' | 'walkthrough' | 'assets';
+type SideTab = 'sam' | 'objects' | 'scenery' | 'materials' | 'lighting' | 'walkthrough' | 'assets';
 type SideViewMode = 'panel' | 'split' | 'canvas';
 type DockSide = 'left' | 'right';
 type AssetFilter = 'all' | ImportedAssetCategory;
@@ -74,12 +77,15 @@ export interface MiniAgentSamCallbacks {
   onResetStudio: () => void;
   onArmProp: (propType: SceneryPropType) => void;
   onCancelArm: () => void;
-  onImportFiles: (files: File[]) => Promise<void>;
+  onImportFiles: (files: File[]) => Promise<StudioImportReport>;
+  onImportToLibrary: (files: File[]) => Promise<StudioImportReport>;
   onPlaceMediaAsset: (assetId: string) => void;
   onArmImageInScene: (asset: DroppedImageAsset) => void;
   onPlayMediaAudio: (assetId: string) => void;
   onApplyTranscript: (assetId: string, asBeats: boolean) => void;
   onRemoveMediaAsset: (assetId: string) => void;
+  onSelectSceneItem: (id: string) => void;
+  onSetSceneItemVisibility: (id: string, visible: boolean) => void;
   onInspectorChange: (patch: {
     x?: number;
     y?: number;
@@ -212,10 +218,19 @@ export class MiniAgentSam {
   private viewportDropHintEl!: HTMLDivElement;
   private exportMenuEl!: HTMLDivElement;
 
-  private activeTab: SideTab = 'sam';
-  private viewMode: SideViewMode = 'split';
+  private activeTab: SideTab = 'objects';
+  private studioMode: 'scene' | 'design' | 'generate' = 'scene';
+  private inspectorOpen = true;
+  private inspectorEl!: HTMLElement;
+  private modeContentEl!: HTMLElement;
+  private designItems: Array<{id:string;kind:'frame'|'rectangle'|'text'|'image';x:number;y:number;width:number;height:number;color:string;text?:string;src?:string}> = [];
+  private selectedDesignId: string | null = null;
+  private designTool: 'select'|'frame'|'rectangle'|'text' = 'select';
+  private generateQuery = '';
+  private generateFilter: 'all'|'models'|'templates' = 'all';
+  private viewMode: SideViewMode = 'panel';
   private dockSide: DockSide = 'left';
-  private sideWidth = 420;
+  private sideWidth = 318;
   private collapsed = false;
   private timelineCollapsed = false;
   private exportMenuOpen = false;
@@ -276,8 +291,13 @@ export class MiniAgentSam {
   private assetSearch = '';
   private savedSlots: SavedProjectSlot[] = [];
   private ingestProgress: IngestProgressState | null = null;
+  private assetImportReport: StudioImportReport | null = null;
+  private assetImportPending: string[] = [];
+  private assetImportBusy = false;
 
   private selectedDetails: SelectedObjectDetails | null = null;
+  private sceneItems: SerializedSceneryItem[] = [];
+  private sceneSearch = "";
   private sceneryCount = 0;
   private canUndo = false;
   private canRedo = false;
@@ -302,6 +322,16 @@ export class MiniAgentSam {
     this.collapsed = typeof window !== 'undefined' && window.innerWidth <= 720;
     this.root = document.createElement('div');
     this.root.className = 'ws-shell';
+    try {
+      const saved=JSON.parse(window.localStorage.getItem('primetech.design.canvas.v1')||'[]');
+      if(Array.isArray(saved))this.designItems=saved.filter((item:unknown):item is (typeof this.designItems)[number]=>{
+        if(typeof item!=='object'||item===null)return false;
+        const obj=item as Record<string,unknown>;
+        return typeof obj.id==='string'&&['frame','rectangle','text','image'].includes(String(obj.kind))
+          &&['x','y','width','height'].every(k=>typeof obj[k]==='number'&&Number.isFinite(obj[k]))
+          &&typeof obj.color==='string';
+      }).slice(0,500);
+    } catch {/* Continue with a blank design document. */}
     this.buildShell();
     document.body.prepend(this.root);
     this.applyLayoutState();
@@ -309,6 +339,7 @@ export class MiniAgentSam {
   }
 
   public openTab(tab: SideTab, expand = true): void {
+    this.studioMode='scene';
     this.activeTab = tab;
     if (expand) this.collapsed = false;
     if (this.viewMode === 'canvas') this.viewMode = 'split';
@@ -338,28 +369,32 @@ export class MiniAgentSam {
       <aside class="ws-rail" aria-label="SamScene workspace navigation">
         <div class="ws-rail-group">
           <button type="button" class="ws-rail-btn" id="wsOpenShowcaseBtn" title="PrimeTech Showcase &amp; SamScene Case Study">
-            <svg width="18" height="18" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><polygon points="6,13 11,5 19,5 16,13"/><polygon points="20,6 27,13 22,20 17,13"/><polygon points="12,18 23,18 19,23 9,23"/><polygon points="6,14 10,14 10,27 6,22"/></svg>
+            <img src="/brand/p-prime-electric.svg" alt="" class="ws-prime-brandmark" />
             <span>Prime</span>
           </button>
           <button type="button" class="ws-rail-btn is-active" data-rail-tab="sam" title="Sam Composer &amp; Storyboard">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 10.7l-6.1 1.9L12 18.4l-1.9-5.8L4 10.7l6.1-1.9L12 3z"/></svg>
-            <span>Sam</span>
+            <span>Agent</span>
+          </button>
+          <button type="button" class="ws-rail-btn" data-rail-tab="objects" title="Scene Hierarchy, Objects &amp; Transform Inspector">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span>Objects</span>
           </button>
           <button type="button" class="ws-rail-btn" data-rail-tab="scenery" title="Stage, Environments &amp; Inspector">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-            <span>Stage</span>
+            <span>Scene</span>
           </button>
           <button type="button" class="ws-rail-btn" data-rail-tab="materials" title="Procedural PBR Material Library &amp; 3D Brush">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
-            <span>PBR</span>
+            <span>Sculpt</span>
           </button>
           <button type="button" class="ws-rail-btn" data-rail-tab="lighting" title="Dynamic Lighting, Sky Dome &amp; Galaxies">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="M4.93 4.93l1.41 1.41"/><path d="M17.66 17.66l1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="M6.34 17.66l-1.41 1.41"/><path d="M19.07 4.93l-1.41 1.41"/></svg>
-            <span>Sky/Lit</span>
+            <span>Light</span>
           </button>
           <button type="button" class="ws-rail-btn" data-rail-tab="walkthrough" title="Direct Camera &amp; SamSpeak Voice Studio">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
-            <span>Direct</span>
+            <span>Camera</span>
           </button>
           <button type="button" class="ws-rail-btn" data-rail-tab="assets" title="Asset Library, Video Keyframe Packs &amp; Templates">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
@@ -403,6 +438,11 @@ export class MiniAgentSam {
           </div>
         </header>
 
+        <nav class="ws-editor-tabs" aria-label="Scene editor sections">
+          <button type="button" data-scene-tab="objects" class="is-active">Objects</button>
+          <button type="button" data-scene-tab="assets">Assets</button>
+          <button type="button" data-scene-tab="sam">Agent</button>
+        </nav>
         <div class="ws-flow-bar" aria-label="Creativity flow stages">
           <button type="button" class="ws-flow-pill is-active" data-flow-step="compose"><span>1</span>Sam</button>
           <button type="button" class="ws-flow-pill" data-flow-step="stage"><span>2</span>Stage</button>
@@ -419,7 +459,19 @@ export class MiniAgentSam {
       <main class="ws-viewport" id="wsViewport">
         <div class="ws-viewport-hud">
           <div class="ws-vp-left">
-            <button type="button" class="ws-vp-pill ws-vp-accent" id="wsExpandSideBtn" hidden>Studio Tools</button>
+            <button type="button" class="ws-vp-pill ws-vp-accent" id="wsExpandSideBtn" hidden>Tools</button>
+            <div class="ws-prime-mode-switch" role="group" aria-label="PrimeTech workspace">
+              <button type="button" data-pt-mode="scene" aria-pressed="true">3D Scene</button>
+              <button type="button" data-pt-mode="design" aria-pressed="false">Design</button>
+              <button type="button" data-pt-mode="generate" aria-pressed="false">Generate</button>
+            </div>
+            <div class="ws-prime-create">
+              <button type="button" class="ws-vp-pill ws-prime-create-trigger" id="wsSceneCreateBtn" aria-expanded="false" aria-controls="wsSceneCreateMenu">＋ Create</button>
+              <div class="ws-prime-create-menu" id="wsSceneCreateMenu" role="menu" hidden>
+                <div class="ws-prime-menu-title">Add to scene</div>
+                ${SCENERY_PROP_OPTIONS.map(item=>'<button type="button" role="menuitem" data-pt-create="'+escapeHtml(item.type)+'">'+escapeHtml(item.label)+'</button>').join('')}
+              </div>
+            </div>
             <button type="button" class="ws-vp-pill" id="wsHudShowcaseBtn" title="Return to PrimeTech Showcase &amp; Case Study">PrimeTech</button>
             <div class="ws-vp-badge">
               <strong>SAMSCENE</strong>
@@ -452,10 +504,11 @@ export class MiniAgentSam {
                 </button>
               </div>
             </div>
-            <button type="button" class="ws-vp-pill" id="wsResetCamBtn">Reset View</button>
+            <button type="button" class="ws-vp-pill" id="wsToggleInspectorBtn" aria-pressed="true" title="Toggle property inspector">Properties</button><button type="button" class="ws-vp-pill" id="wsResetCamBtn">Reset View</button>
           </div>
         </div>
 
+        <div class="ws-mode-content" id="wsModeContent" hidden></div>
         <div class="ws-armed-banner" id="wsArmedBanner" hidden>
           <span id="wsArmedBannerText">Click anywhere on the stage floor to place</span>
           <button type="button" class="ws-mini-btn" id="wsCancelArmBtn">Cancel (Esc)</button>
@@ -483,7 +536,7 @@ export class MiniAgentSam {
 
         <div class="ws-timeline-bar" id="wsTimelineBar"></div>
       </main>
-
+      <aside class="ws-properties-dock" id="wsPropertiesDock" aria-label="Scene inspector"></aside>
       <div class="ws-drop-overlay" id="wsDropOverlay" hidden>
         <div class="ws-drop-overlay-box">
           <strong>Drop GLB / glTF, BIM (.ifc) or Studio Media into SamScene</strong>
@@ -496,6 +549,8 @@ export class MiniAgentSam {
     this.splitterEl = this.root.querySelector('#wsSplitter') as HTMLDivElement;
     this.viewportEl = this.root.querySelector('#wsViewport') as HTMLElement;
     this.sideBodyEl = this.root.querySelector('#wsSideBody') as HTMLDivElement;
+    this.inspectorEl = this.root.querySelector('#wsPropertiesDock') as HTMLElement;
+    this.modeContentEl = this.root.querySelector('#wsModeContent') as HTMLElement;
     this.timelineBarEl = this.root.querySelector('#wsTimelineBar') as HTMLDivElement;
     this.subtitleEl = this.root.querySelector('#wsSubtitle') as HTMLDivElement;
     this.toastEl = this.root.querySelector('#wsToast') as HTMLDivElement;
@@ -516,6 +571,79 @@ export class MiniAgentSam {
   }
 
   private attachShellEvents(): void {
+    this.root.querySelectorAll<HTMLButtonElement>('[data-pt-mode]').forEach(button=>{
+      button.addEventListener('click',()=>{
+        const mode=button.dataset.ptMode as 'scene'|'design'|'generate';
+        if(!mode)return;
+        this.studioMode=mode;
+        if(mode==='scene'){
+          this.activeTab='objects';
+          this.viewMode='panel';
+          this.collapsed=false;
+        }else if(mode==='design'){
+          this.collapsed=true;
+        }else{
+          this.collapsed=true;
+          void this.callbacks.onRefreshTemplates().catch(()=>{});
+        }
+        this.applyLayoutState();
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLButtonElement>('[data-scene-tab]').forEach(button=>button.addEventListener('click',()=>{
+      const tab=button.dataset.sceneTab as SideTab;
+      if(!tab)return;
+      this.studioMode='scene';
+      this.activeTab=tab;
+      this.viewMode='panel';
+      this.collapsed=false;
+      this.applyLayoutState();
+      this.render();
+    }));
+    const createButton=this.root.querySelector<HTMLButtonElement>('#wsSceneCreateBtn');
+    const createMenu=this.root.querySelector<HTMLElement>('#wsSceneCreateMenu');
+    createButton?.addEventListener('click',()=>{
+      if(!createMenu)return;
+      createMenu.hidden=!createMenu.hidden;
+      createButton.setAttribute('aria-expanded',String(!createMenu.hidden));
+    });
+    createMenu?.querySelectorAll<HTMLButtonElement>('[data-pt-create]').forEach(button=>button.addEventListener('click',()=>{
+      const type=button.dataset.ptCreate as SceneryPropType;
+      if(createMenu)createMenu.hidden=true;
+      createButton?.setAttribute('aria-expanded','false');
+      this.studioMode='scene';
+      this.collapsed=false;
+      this.activeTab='objects';
+      this.applyLayoutState();
+      this.render();
+      this.callbacks.onArmProp(type);
+      this.setArmedPlacement(SCENERY_PROP_OPTIONS.find(item=>item.type===type)?.label||type);
+    }));
+    this.root.addEventListener('pointerdown',(event)=>{
+      if(createMenu && !createMenu.hidden && !(event.target as Element).closest('.ws-prime-create')){
+        createMenu.hidden=true;createButton?.setAttribute('aria-expanded','false');
+      }
+    });
+    const designKeydown=(event:KeyboardEvent)=>{
+      if(this.studioMode!=='design')return;
+      const target=event.target as HTMLElement|null;
+      if(target?.closest('input,textarea,[contenteditable="true"]'))return;
+      if(event.key==='Escape'){
+        this.selectedDesignId=null;this.renderModeContent();return;
+      }
+      if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='d'){
+        if(!this.selectedDesignId)return;
+        event.preventDefault();this.duplicateSelectedDesignLayer();
+        return;
+      }
+      if((event.key==='Backspace'||event.key==='Delete')&&this.selectedDesignId){
+        event.preventDefault();
+        this.designItems=this.designItems.filter(item=>item.id!==this.selectedDesignId);
+        this.selectedDesignId=null;this.saveDesign();this.renderModeContent();
+      }
+    };
+    document.addEventListener('keydown',designKeydown);
+    this.cleanupListeners.push(()=>document.removeEventListener('keydown',designKeydown));
     this.root.querySelector('#wsOpenShowcaseBtn')?.addEventListener('click', () => {
       this.callbacks.onOpenShowcase();
     });
@@ -528,6 +656,7 @@ export class MiniAgentSam {
       btn.addEventListener('click', () => {
         const next = btn.dataset.railTab as SideTab;
         if (!next) return;
+        this.studioMode='scene';
         if (this.collapsed) this.collapsed = false;
         if (this.viewMode === 'canvas') this.viewMode = 'split';
         this.activeTab = next;
@@ -678,6 +807,10 @@ export class MiniAgentSam {
       this.callbacks.onExportIamScene();
     });
 
+    this.root.querySelector('#wsToggleInspectorBtn')?.addEventListener('click',()=>{
+      this.inspectorOpen=!this.inspectorOpen;
+      this.renderHeaderState();this.renderInspectorDock();
+    });
     this.root.querySelector('#wsResetCamBtn')?.addEventListener('click', () => {
       this.autoTour = false;
       this.callbacks.onResetStudio();
@@ -889,6 +1022,7 @@ export class MiniAgentSam {
     if (this.activeTab === 'assets') {
       this.renderBody();
     }
+    if(this.studioMode==='generate')this.renderModeContent();
   }
 
   public syncMediaAssets(assets: StudioMediaAsset[]): void {
@@ -898,6 +1032,7 @@ export class MiniAgentSam {
       this.selectedVideoAssetId = videos[0].id;
     }
     this.renderBody();
+    if(this.studioMode==='generate')this.renderModeContent();
   }
 
   public syncSavedSlots(slots: SavedProjectSlot[]): void {
@@ -935,6 +1070,7 @@ export class MiniAgentSam {
     if (this.activeTab === 'scenery' || this.activeTab === 'sam' || this.viewMode !== 'panel') {
       this.renderBody();
     }
+    this.renderInspectorDock();
   }
 
   public syncMood(id: AtmosphereMoodId): void {
@@ -947,6 +1083,7 @@ export class MiniAgentSam {
     ) {
       this.renderBody();
     }
+    this.renderInspectorDock();
   }
 
   public syncLightingState(state: DynamicLightingState): void {
@@ -954,6 +1091,7 @@ export class MiniAgentSam {
     if (this.activeTab === 'lighting') {
       this.renderBody();
     }
+    this.renderInspectorDock();
   }
 
   public syncStageDynamics(explode: number, spin: number): void {
@@ -973,7 +1111,14 @@ export class MiniAgentSam {
   public syncSelection(details: SelectedObjectDetails | null, totalCount: number): void {
     this.selectedDetails = details;
     this.sceneryCount = totalCount;
-    if (this.activeTab === 'scenery' || this.viewMode !== 'panel') this.renderBody();
+    if (this.activeTab === 'scenery' || this.activeTab === 'objects' || this.viewMode !== 'panel') this.renderBody();
+    this.renderInspectorDock();
+  }
+
+  public syncSceneItems(items: SerializedSceneryItem[]): void {
+    this.sceneItems = items;
+    if (this.activeTab === 'objects') this.renderBody();
+    this.renderInspectorDock();
   }
 
   public setMoviePlaybackState(playing: boolean, beatIndex = -1): void {
@@ -1144,6 +1289,16 @@ export class MiniAgentSam {
   }
 
   private renderHeaderState(): void {
+    this.root.dataset.ptMode=this.studioMode;
+    this.root.classList.toggle('has-properties',this.inspectorOpen && this.studioMode==='scene');
+    this.root.querySelectorAll<HTMLButtonElement>('[data-pt-mode]').forEach(btn=>{
+      const selected=btn.dataset.ptMode===this.studioMode;
+      btn.classList.toggle('is-active',selected);
+      btn.setAttribute('aria-pressed',String(selected));
+    });
+    this.root.querySelectorAll<HTMLButtonElement>('[data-scene-tab]').forEach(btn=>{
+      btn.classList.toggle('is-active',btn.dataset.sceneTab===this.activeTab);
+    });
     this.root.querySelectorAll<HTMLButtonElement>('[data-rail-tab]').forEach((btn) => {
       const active = this.viewMode !== 'canvas' && btn.dataset.railTab === this.activeTab;
       btn.classList.toggle('is-active', active);
@@ -1166,10 +1321,13 @@ export class MiniAgentSam {
       btn.classList.toggle('is-active', isActive);
     });
 
-    const titleEl = this.root.querySelector('#wsSideMovieTitle');
-    if (titleEl) {
-      titleEl.textContent = `${this.movieTitle} • ${this.beats.length} beats`;
-    }
+    const labels:Record<SideTab,string>={sam:'Agent & storyboard',objects:'Scene Objects',scenery:'Scene & environment',materials:'Sculpt & materials',lighting:'Lighting & sky',walkthrough:'Camera & direction',assets:'Asset library'};
+    const panelTitle=this.root.querySelector('.ws-side-title');
+    if(panelTitle)panelTitle.textContent=labels[this.activeTab];
+    const titleEl=this.root.querySelector('#wsSideMovieTitle');
+    if(titleEl)titleEl.textContent=this.activeTab==='objects'?`${this.sceneItems.length} objects`:
+      this.activeTab==='assets'?`${this.mediaAssets.length} assets · ${this.studioTemplates.length} templates`:
+      `${this.beats.length} beats · ${this.movieTitle}`;
 
     const playBtn = this.root.querySelector('#wsPlayMovieBtn') as HTMLButtonElement | null;
     const stopBtn = this.root.querySelector('#wsStopMovieBtn') as HTMLButtonElement | null;
@@ -1179,11 +1337,293 @@ export class MiniAgentSam {
     this.syncHistoryState(this.canUndo, this.canRedo);
   }
 
+  private renderInspectorDock(): void {
+    if (!this.inspectorEl) return;
+    const show=this.studioMode==='scene'&&this.inspectorOpen;
+    this.inspectorEl.hidden=!show;
+    this.root.classList.toggle('has-properties',show);
+    const toggle=this.root.querySelector<HTMLButtonElement>('#wsToggleInspectorBtn');
+    if(toggle)toggle.setAttribute('aria-pressed',String(show));
+    if(!show)return;
+    const selected=this.selectedDetails;
+    const field=(label:string,value:number,key:string,step=.1)=>'<label class="pt-inspector-input"><span>'+label+'</span><input type="number" step="'+step+'" data-pt-field="'+key+'" value="'+Number(value.toFixed(3))+'"/></label>';
+    this.inspectorEl.innerHTML=`
+      <header class="pt-inspector-header"><strong>Properties</strong><button type="button" id="ptInspectorClose" aria-label="Close inspector">×</button></header>
+      ${selected?`
+        <section class="pt-inspector-section">
+          <div class="pt-inspector-heading"><span>${escapeHtml(selected.label)}</span><small>${escapeHtml(selected.kind)}</small></div>
+          <div class="pt-inspector-group-title">Transform</div>
+          <div class="pt-inspector-grid">${field('X',selected.position[0],'x')}${field('Y',selected.position[1],'y')}${field('Z',selected.position[2],'z')}</div>
+          <div class="pt-inspector-grid pt-inspector-grid-two">${field('Rotation Y°',selected.rotationYDeg,'rotationYDeg',1)}${field('Scale',selected.scale,'scale',.05)}</div>
+          <label class="pt-inspector-switch"><span>Visible in scene</span><input type="checkbox" id="ptSelectedVisible" ${selected.visible?'checked':''}/></label>
+          ${selected.animationClips?.length?'<div class="pt-inspector-group-title">Animation</div><p class="pt-inspector-tip">'+selected.animationClips.length+' GLB clips available in the scene timeline.</p>':''}
+          <div class="pt-inspector-action-row"><button type="button" data-pt-object="focus">Focus</button><button type="button" data-pt-object="rotate">Rotate</button><button type="button" data-pt-object="delete">Delete</button></div>
+        </section>`:`
+        <section class="pt-inspector-section">
+          <div class="pt-inspector-heading"><span>Scene</span><small>Project settings</small></div>
+          <label class="pt-inspector-select"><span>Environment</span><select id="ptInspectorEnvironment">${ENVIRONMENT_LEVELS.map(env=>'<option value="'+escapeHtml(env.id)+'" '+(env.id===this.activeEnvironment?'selected':'')+'>'+escapeHtml(env.label)+'</option>').join('')}</select></label>
+          <div class="pt-inspector-group-title">Atmosphere</div>
+          <div class="pt-inspector-moods">${ATMOSPHERE_LIST.map(m=>'<button type="button" data-pt-mood="'+escapeHtml(m.id)+'" class="'+(m.id===this.activeMood?'is-active':'')+'">'+escapeHtml(m.label)+'</button>').join('')}</div>
+          <div class="pt-inspector-group-title">Lighting</div>
+          <label class="pt-inspector-range"><span>Key light <output>${this.lightingState.keyIntensity.toFixed(2)}</output></span><input type="range" min=".1" max="5" step=".05" data-pt-light="key" value="${this.lightingState.keyIntensity}"/></label>
+          <label class="pt-inspector-range"><span>Ambient intensity <output>${this.lightingState.ambientIntensity.toFixed(2)}</output></span><input type="range" min=".1" max="3" step=".05" data-pt-light="ambient" value="${this.lightingState.ambientIntensity}"/></label>
+          <label class="pt-inspector-range"><span>Shadow softness <output>${this.lightingState.shadowSoftness.toFixed(1)}</output></span><input type="range" min=".1" max="10" step=".1" data-pt-light="softness" value="${this.lightingState.shadowSoftness}"/></label>
+          <label class="pt-inspector-range"><span>Light direction <output>${Math.round(this.lightingState.keyAngle*180/Math.PI)}°</output></span><input type="range" min="-180" max="180" step="1" data-pt-light="angle" value="${this.lightingState.keyAngle*180/Math.PI}"/></label>
+          <button type="button" class="pt-inspector-reset" id="ptResetLighting">Reset lighting</button>
+        </section>`}
+      <section class="pt-inspector-section pt-inspector-quick"><div class="pt-inspector-group-title">Editing</div>
+        <button type="button" data-pt-inspector-tab="materials">Materials</button>
+        <button type="button" data-pt-inspector-tab="lighting">Lighting &amp; sky</button>
+        <button type="button" data-pt-inspector-tab="assets">Assets</button>
+      </section>`;
+    this.inspectorEl.querySelector('#ptInspectorClose')?.addEventListener('click',()=>{this.inspectorOpen=false;this.renderInspectorDock();});
+    this.inspectorEl.querySelectorAll<HTMLInputElement>('[data-pt-field]').forEach(input=>input.addEventListener('change',()=>{
+      const key=input.dataset.ptField;
+      if(!selected||!key||!Number.isFinite(input.valueAsNumber))return;
+      if(key==='scale'&&(input.valueAsNumber<.25||input.valueAsNumber>4))return;
+      this.callbacks.onInspectorChange({[key]:input.valueAsNumber});
+    }));
+    this.inspectorEl.querySelector<HTMLInputElement>('#ptSelectedVisible')?.addEventListener('change',event=>{
+      this.callbacks.onInspectorChange({visible:(event.target as HTMLInputElement).checked});
+    });
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-pt-object]').forEach(button=>button.addEventListener('click',()=>{
+      if(button.dataset.ptObject==='focus')this.callbacks.onFocusSelectedProp();
+      if(button.dataset.ptObject==='rotate')this.callbacks.onRotateSelectedProp();
+      if(button.dataset.ptObject==='delete')this.callbacks.onDeleteSelectedProp();
+    }));
+    this.inspectorEl.querySelector<HTMLSelectElement>('#ptInspectorEnvironment')?.addEventListener('change',event=>{
+      this.callbacks.onSelectEnvironment((event.target as HTMLSelectElement).value as EnvironmentLevelId);
+    });
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-pt-mood]').forEach(button=>button.addEventListener('click',()=>{
+      this.callbacks.onSelectMood(button.dataset.ptMood as AtmosphereMoodId);
+    }));
+    this.inspectorEl.querySelectorAll<HTMLInputElement>('[data-pt-light]').forEach(input=>input.addEventListener('input',()=>{
+      const value=input.valueAsNumber;
+      input.closest('label')?.querySelector('output')?.replaceChildren(document.createTextNode(input.dataset.ptLight==='angle'?String(Math.round(value))+'°':value.toFixed(2)));
+      if(input.dataset.ptLight==='key'){this.lightingState.keyIntensity=value;this.callbacks.onKeyIntensityChange(value);}
+      if(input.dataset.ptLight==='ambient'){this.lightingState.ambientIntensity=value;this.callbacks.onAmbientIntensityChange(value);}
+      if(input.dataset.ptLight==='softness'){this.lightingState.shadowSoftness=value;this.callbacks.onShadowSoftnessChange(value);}
+      if(input.dataset.ptLight==='angle'){this.lightingState.keyAngle=value*Math.PI/180;this.callbacks.onLightAngleChange(value*Math.PI/180);}
+    }));
+    this.inspectorEl.querySelector('#ptResetLighting')?.addEventListener('click',()=>this.callbacks.onResetLighting());
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-pt-inspector-tab]').forEach(button=>button.addEventListener('click',()=>{
+      this.openTab(button.dataset.ptInspectorTab as SideTab);
+    }));
+  }
+
+  private saveDesign(): void {
+    try {window.localStorage.setItem('primetech.design.canvas.v1',JSON.stringify(this.designItems));}
+    catch {
+      this.showToast('Design storage is full. Your changes remain open, but export the document before leaving.');
+    }
+  }
+
+  private duplicateSelectedDesignLayer(): void {
+    const selected=this.designItems.find(item=>item.id===this.selectedDesignId);
+    if(!selected)return;
+    const duplicate={...selected,id:'design:copy:'+Date.now(),x:selected.x+24,y:selected.y+24};
+    this.designItems.push(duplicate);
+    this.selectedDesignId=duplicate.id;
+    this.saveDesign();
+    this.renderModeContent();
+  }
+
+  private renderModeContent(): void {
+    if(!this.modeContentEl)return;
+    this.modeContentEl.hidden=this.studioMode==='scene';
+    if(this.studioMode==='scene'){this.modeContentEl.replaceChildren();return;}
+    if(this.studioMode==='design'){
+      const selected=this.designItems.find(item=>item.id===this.selectedDesignId);
+      this.modeContentEl.innerHTML=`
+        <section class="pt-design-workspace" data-has-selection="${selected?'true':'false'}" aria-label="PrimeTech Design canvas">
+          <aside class="pt-design-layers"><header><strong>Layers</strong><small>${this.designItems.length} objects</small></header>
+            ${this.designItems.length?this.designItems.map(item=>'<button type="button" data-design-select="'+escapeHtml(item.id)+'" class="'+(item.id===this.selectedDesignId?'is-selected':'')+'">'+escapeHtml(item.kind==='text'?(item.text||'Text'):item.kind==='frame'?'Frame':item.kind==='image'?'Image':'Rectangle')+'</button>').join(''):'<p>Use the toolbar to create your first layer.</p>'}
+            <button type="button" id="ptDesignImport">Import image</button>
+            <input type="file" id="ptDesignUpload" accept="image/png,image/jpeg,image/webp,image/gif" hidden/>
+          </aside>
+          <div class="pt-design-board">
+            <div class="pt-design-toolbar" role="toolbar" aria-label="Canvas creation tools">
+              ${([['select','Select'],['frame','Frame'],['rectangle','Rectangle'],['text','Text']] as const).map(([id,label])=>'<button type="button" data-design-tool="'+id+'" aria-label="'+label+'" class="'+(this.designTool===id?'is-active':'')+'">'+(id==='select'?'↖':id==='frame'?'▣':id==='rectangle'?'▢':'T')+'</button>').join('')}
+              <button type="button" id="ptDesignImageTool" aria-label="Import image" title="Import image">▧</button>
+            </div>
+            <div class="pt-design-stage" id="ptDesignStage" role="group" aria-label="Design objects">
+              ${this.designItems.map(item=>'<div tabindex="0" role="button" aria-label="'+escapeHtml((item.kind==='text'?item.text:item.kind)||'Design object')+'" data-design-object="'+escapeHtml(item.id)+'" class="pt-design-object pt-design-'+item.kind+(item.id===this.selectedDesignId?' is-selected':'')+'" style="left:'+item.x+'px;top:'+item.y+'px;width:'+item.width+'px;height:'+item.height+'px;background:'+(item.kind==='text'||item.kind==='image'?'transparent':item.color)+';">'+(item.kind==='text'?escapeHtml(item.text||'Text'):item.kind==='image'&&item.src?'<img src="'+escapeHtml(item.src)+'" alt="" draggable="false"/>':'')+'</div>').join('')}
+            </div>
+            <div class="pt-design-board-footer"><span>Design · ${this.designItems.length} layers</span><button type="button" id="ptDesignExport">Export document</button></div>
+          </div>
+          <aside class="pt-design-properties"><header><strong>${selected?'Layer':'Page'}</strong><small>${selected?escapeHtml(selected.kind):'Design document'}</small></header>
+            ${selected?`
+              ${selected.kind!=='image'?`<label>Color <input type="color" id="ptDesignColor" value="${selected.color}"/></label>`:''}
+              <div class="pt-design-field-grid">${([['X','x'],['Y','y'],['W','width'],['H','height']] as const).map(([label,key])=>'<label>'+label+'<input type="number" data-design-field="'+key+'" value="'+selected[key]+'"/></label>').join('')}</div>
+              ${selected.kind==='text'?'<label>Text <textarea id="ptDesignText">'+escapeHtml(selected.text||'')+'</textarea></label>':''}
+              <button type="button" id="ptDesignDuplicate">Duplicate layer</button>
+              <button type="button" id="ptDesignDelete">Delete selected layer</button>`:`<p>Select a layer to edit its position, size and appearance.</p>`}
+          </aside>
+        </section>`;
+      this.modeContentEl.querySelectorAll<HTMLButtonElement>('[data-design-tool]').forEach(button=>button.addEventListener('click',()=>{
+        const tool=button.dataset.designTool as typeof this.designTool;
+        this.designTool=tool;
+        if(tool!=='select'){
+          const idx=this.designItems.length+1;
+          const item={id:'design:'+Date.now()+':'+idx,kind:tool as 'frame'|'rectangle'|'text',x:140+idx*10,y:100+idx*8,width:tool==='text'?230:tool==='frame'?400:200,height:tool==='text'?56:tool==='frame'?280:130,color:tool==='frame'?'#ffffff':'#6699ff',...(tool==='text'?{text:'Text layer'}:{})};
+          this.designItems.push(item);
+          this.selectedDesignId=item.id;
+          this.designTool='select';
+          this.saveDesign();
+        }
+        this.renderModeContent();
+      }));
+      this.modeContentEl.querySelectorAll<HTMLButtonElement>('[data-design-select]').forEach(button=>button.addEventListener('click',()=>{this.selectedDesignId=button.dataset.designSelect||null;this.renderModeContent();}));
+      this.modeContentEl.querySelectorAll<HTMLElement>('[data-design-object]').forEach(el=>el.addEventListener('pointerdown',event=>{
+        if(event.button!==0)return;
+        event.preventDefault();event.stopPropagation();
+        const item=this.designItems.find(item=>item.id===el.dataset.designObject);
+        if(!item)return;
+        this.selectedDesignId=item.id;
+        this.modeContentEl.querySelectorAll('.pt-design-object').forEach(n=>n.classList.toggle('is-selected',n===el));
+        const origin={x:event.clientX,y:event.clientY,left:item.x,top:item.y};
+        el.setPointerCapture(event.pointerId);
+        const move=(next:PointerEvent)=>{
+          item.x=Math.round(Math.max(0,origin.left+next.clientX-origin.x));
+          item.y=Math.round(Math.max(0,origin.top+next.clientY-origin.y));
+          el.style.left=item.x+'px';el.style.top=item.y+'px';
+        };
+        const finish=()=>{
+          el.removeEventListener('pointermove',move);
+          el.removeEventListener('pointerup',finish);
+          el.removeEventListener('pointercancel',finish);
+          this.saveDesign();this.renderModeContent();
+        };
+        el.addEventListener('pointermove',move);
+        el.addEventListener('pointerup',finish);
+        el.addEventListener('pointercancel',finish);
+      }));
+      this.modeContentEl.querySelectorAll<HTMLInputElement>('[data-design-field]').forEach(input=>input.addEventListener('change',()=>{
+        const item=this.designItems.find(item=>item.id===this.selectedDesignId);
+        const key=input.dataset.designField as 'x'|'y'|'width'|'height';
+        if(!item||!['x','y','width','height'].includes(key)||!Number.isFinite(input.valueAsNumber))return;
+        item[key]=Math.max(key==='x'||key==='y'?0:10,Math.round(input.valueAsNumber));
+        this.saveDesign();this.renderModeContent();
+      }));
+      this.modeContentEl.querySelector<HTMLInputElement>('#ptDesignColor')?.addEventListener('input',event=>{
+        const item=this.designItems.find(item=>item.id===this.selectedDesignId);
+        if(item){item.color=(event.target as HTMLInputElement).value;this.saveDesign();this.renderModeContent();}
+      });
+      this.modeContentEl.querySelector<HTMLTextAreaElement>('#ptDesignText')?.addEventListener('change',event=>{
+        const item=this.designItems.find(item=>item.id===this.selectedDesignId);
+        if(item){item.text=(event.target as HTMLTextAreaElement).value;this.saveDesign();this.renderModeContent();}
+      });
+      this.modeContentEl.querySelector('#ptDesignDuplicate')?.addEventListener('click',()=>this.duplicateSelectedDesignLayer());
+      this.modeContentEl.querySelector('#ptDesignDelete')?.addEventListener('click',()=>{
+        this.designItems=this.designItems.filter(item=>item.id!==this.selectedDesignId);
+        this.selectedDesignId=null;this.saveDesign();this.renderModeContent();
+      });
+      const uploadInput=this.modeContentEl.querySelector<HTMLInputElement>('#ptDesignUpload');
+      const chooseImage=()=>uploadInput?.click();
+      this.modeContentEl.querySelector('#ptDesignImport')?.addEventListener('click',chooseImage);
+      this.modeContentEl.querySelector('#ptDesignImageTool')?.addEventListener('click',chooseImage);
+      uploadInput?.addEventListener('change',async()=>{
+        const file=uploadInput.files?.[0];
+        uploadInput.value='';
+        if(!file)return;
+        if(!['image/png','image/jpeg','image/webp','image/gif'].includes(file.type)||file.size>12_000_000){
+          this.showToast('Import a PNG, JPEG, WebP or GIF image under 12 MB.');
+          return;
+        }
+        try {
+          const source=await new Promise<string>((resolve,reject)=>{
+            const reader=new FileReader();
+            reader.onload=()=>resolve(String(reader.result||''));
+            reader.onerror=()=>reject(reader.error);
+            reader.readAsDataURL(file);
+          });
+          const image=await createImageBitmap(file);
+          const ratio=Math.min(1,480/Math.max(image.width,1),320/Math.max(image.height,1));
+          const width=Math.max(20,Math.round(image.width*ratio));
+          const height=Math.max(20,Math.round(image.height*ratio));
+          image.close();
+          const item={id:'design:image:'+Date.now(),kind:'image' as const,x:175,y:110,width,height,color:'#ffffff',src:source,text:file.name};
+          this.designItems.push(item);
+          this.selectedDesignId=item.id;
+          this.saveDesign();
+          this.renderModeContent();
+        }catch(error){
+          this.showToast(error instanceof Error?error.message:'Could not load the image.');
+        }
+      });
+      this.modeContentEl.querySelector('#ptDesignExport')?.addEventListener('click',()=>{
+        const blob=new Blob([JSON.stringify({format:'primetech.design.v1',layers:this.designItems},null,2)],{type:'application/json'});
+        const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='primetech-design.json';a.click();URL.revokeObjectURL(url);
+      });
+      return;
+    }
+    const assets=this.mediaAssets.filter(a=>['model','bim','image'].includes(a.category));
+    const bundled=SHOWCASE_GLB_ASSETS;
+    const templates=this.studioTemplates.filter(t=>t.status!=='archived');
+    this.modeContentEl.innerHTML=`
+      <section class="pt-generate-workspace" aria-label="PrimeTech model and template gallery">
+        <header><div><small>PRIMETECH / LIBRARY</small><h1>Models &amp; templates</h1><p>Find a source model or reusable template, then open it in your 3D scene.</p></div>
+          <button type="button" id="ptGenerateImport">Import 3D asset</button></header>
+        <div class="pt-generate-filters"><label>Search models <input type="search" id="ptGenerateSearch" placeholder="Search imported models and templates" value="${escapeHtml(this.generateQuery)}"/></label>
+          ${([['all','All'],['models','Models'],['templates','Templates']] as const).map(([id,label])=>'<button type="button" data-generate-filter="'+id+'" class="'+(this.generateFilter===id?'is-active':'')+'">'+label+'</button>').join('')}</div>
+        <div class="pt-generate-grid">
+          ${(this.generateFilter!=='templates'?bundled:[]).map(model=>'<article class="pt-model-card" data-bundled-asset="'+escapeHtml(model.url)+'" data-search="'+escapeHtml((model.title+' '+model.description).toLowerCase())+'"><div class="pt-model-cover"><span>◇</span><img data-model-preview="'+escapeHtml(model.url)+'" alt="" hidden/></div><strong>'+escapeHtml(model.title)+'</strong><small>GLB · bundled source model</small><button type="button" data-place-bundled="'+escapeHtml(model.id)+'">Add to scene</button></article>').join('')}
+          ${(this.generateFilter!=='templates'?assets:[]).map(asset=>'<article class="pt-model-card" data-search="'+escapeHtml((asset.name+' '+asset.category).toLowerCase())+'"><div class="pt-model-cover">'+(asset.dataUrl&&asset.category==='image'?'<img src="'+asset.dataUrl+'" alt=""/>':'<span>◇</span>')+'</div><strong>'+escapeHtml(asset.name)+'</strong><small>'+escapeHtml(asset.category.toUpperCase())+'</small><button type="button" data-place-model="'+escapeHtml(asset.id)+'">Add to scene</button></article>').join('')}
+          ${(this.generateFilter!=='models'?templates:[]).map(template=>'<article class="pt-model-card" data-search="'+escapeHtml((template.title+' '+template.category+' '+template.tags.join(' ')).toLowerCase())+'"><div class="pt-model-cover"><span>▧</span></div><strong>'+escapeHtml(template.title)+'</strong><small>'+escapeHtml(template.resource_kind+' · '+template.category)+'</small><button type="button" data-open-template="'+escapeHtml(template.id)+'">Use template</button></article>').join('')}
+        </div>
+        ${!assets.length&&!templates.length?'<div class="pt-model-empty">Your model library has no imported assets yet. Import a GLB, glTF, or IFC file to start.</div>':''}
+      </section>`;
+    void import('./GlbGalleryPreview.ts').then(module=>module.renderGlbGalleryPreviews(this.modeContentEl)).catch(()=>{});
+    this.modeContentEl.querySelectorAll<HTMLButtonElement>('[data-place-bundled]').forEach(button=>button.addEventListener('click',async()=>{
+      const model=SHOWCASE_GLB_ASSETS.find(item=>item.id===button.dataset.placeBundled);
+      if(!model)return;
+      button.disabled=true;button.textContent='Importing…';
+      try {
+        const response=await fetch(model.url);
+        if(!response.ok)throw new Error('Model could not be loaded ('+response.status+')');
+        const blob=await response.blob();
+        await this.callbacks.onImportFiles([new File([blob],model.filename,{type:'model/gltf-binary'})]);
+        this.studioMode='scene';this.collapsed=false;this.activeTab='objects';
+        this.applyLayoutState();this.render();
+      } catch(error) {
+        this.showToast(error instanceof Error?error.message:'Model import failed.');
+        button.disabled=false;button.textContent='Add to scene';
+      }
+    }));
+    const query=this.modeContentEl.querySelector<HTMLInputElement>('#ptGenerateSearch');
+    query?.addEventListener('input',()=>{
+      this.generateQuery=query.value;
+      this.modeContentEl.querySelectorAll<HTMLElement>('.pt-model-card').forEach(card=>{
+        card.hidden=!(card.dataset.search||'').includes(this.generateQuery.trim().toLowerCase());
+      });
+    });
+    if(this.generateQuery)query?.dispatchEvent(new Event('input'));
+    this.modeContentEl.querySelectorAll<HTMLButtonElement>('[data-generate-filter]').forEach(button=>button.addEventListener('click',()=>{
+      this.generateFilter=button.dataset.generateFilter as typeof this.generateFilter;
+      this.renderModeContent();
+    }));
+    this.modeContentEl.querySelectorAll<HTMLButtonElement>('[data-place-model]').forEach(button=>button.addEventListener('click',()=>{
+      const id=button.dataset.placeModel;
+      if(!id)return;
+      this.studioMode='scene';this.activeTab='objects';this.collapsed=false;this.applyLayoutState();this.render();this.callbacks.onPlaceMediaAsset(id);
+    }));
+    this.modeContentEl.querySelectorAll<HTMLButtonElement>('[data-open-template]').forEach(button=>button.addEventListener('click',()=>{
+      const template=this.studioTemplates.find(item=>item.id===button.dataset.openTemplate);
+      if(!template)return;
+      this.studioMode='scene';this.activeTab='objects';this.collapsed=false;this.applyLayoutState();this.render();this.callbacks.onApplyTemplateRecord(template);
+    }));
+    this.modeContentEl.querySelector('#ptGenerateImport')?.addEventListener('click',()=>{
+      this.root.querySelector<HTMLInputElement>('#wsHudFileInput')?.click();
+    });
+  }
+
   private render(): void {
     this.updateBrandStatus();
     this.renderHeaderState();
     this.renderBody();
     this.renderTimelineBar();
+    this.renderInspectorDock();
+    this.renderModeContent();
   }
 
   private renderTimelineBar(): void {
@@ -1291,6 +1731,8 @@ export class MiniAgentSam {
   private renderActivePanel(container: HTMLElement): void {
     if (this.activeTab === 'sam') {
       this.renderSamPanel(container);
+    } else if (this.activeTab === 'objects') {
+      this.renderObjectsPanel(container);
     } else if (this.activeTab === 'scenery') {
       this.renderSceneryPanel(container);
     } else if (this.activeTab === 'materials') {
@@ -1891,6 +2333,102 @@ export class MiniAgentSam {
         this.callbacks.onProjectStateChange();
         this.render();
       });
+    }
+  }
+
+  /** Independent object hierarchy and real selected-object properties; all edits dispatch to SceneryManager. */
+  private renderObjectsPanel(container: HTMLElement): void {
+    const selected = this.selectedDetails;
+    const entries = this.sceneItems.filter(item => !this.sceneSearch ||
+      `${item.label} ${item.kind}`.toLowerCase().includes(this.sceneSearch.toLowerCase()));
+    const groups = [
+      { title: 'Models & BIM', kinds: ['model','bim'] },
+      { title: 'Media & Characters', kinds: ['image','video','character'] },
+      { title: 'Stage Objects', kinds: SCENERY_PROP_OPTIONS.map(item => item.type) },
+    ];
+    const tree = groups.map(group => {
+      const items = entries.filter(item => group.kinds.includes(item.kind));
+      if (!items.length) return '';
+      return `<div class="ws-object-group"><div class="ws-object-group-label"><span>▾ ${escapeHtml(group.title)}</span><small>${items.length}</small></div>
+      ${items.map(item => `<div class="ws-object-entry ${selected?.id===item.id?'is-selected':''}" data-object-id="${escapeHtml(item.id)}">
+        <button type="button" class="ws-object-select" data-scene-select="${escapeHtml(item.id)}" title="Select ${escapeHtml(item.label)}">
+          <span class="ws-object-type">${item.kind==='model'?'⬡':item.kind==='bim'?'▥':item.kind==='video'?'▶':item.kind==='character'?'♟':'◇'}</span>
+          <span class="ws-object-name">${escapeHtml(item.label)}</span>
+          <small>${escapeHtml(item.kind)}</small>
+        </button>
+        <button type="button" class="ws-object-visibility" data-scene-visibility="${escapeHtml(item.id)}" title="${item.visible?'Hide':'Show'} ${escapeHtml(item.label)}" aria-label="${item.visible?'Hide':'Show'} ${escapeHtml(item.label)}">${item.visible?'◉':'◌'}</button>
+      </div>`).join('')}</div>`;
+    }).join('');
+    container.innerHTML = `
+      <div class="ws-objects-header"><div><strong>Scene Objects</strong><span>Hierarchy · ${this.sceneItems.length} editable objects</span></div>
+        <button type="button" class="ws-mini-btn" id="wsObjectsRefreshBtn" title="Refresh scene hierarchy">↻</button>
+      </div>
+      <div class="ws-object-toolbar">
+        <input id="wsObjectSearch" class="ws-input" type="search" placeholder="Find objects…" aria-label="Search scene objects" value="${escapeHtml(this.sceneSearch)}"/>
+        <select id="wsObjectQuickAdd" class="ws-select" title="Create a stage object"><option value="">＋ Create</option>${SCENERY_PROP_OPTIONS.map(item=>`<option value="${item.type}">${escapeHtml(item.label)}</option>`).join('')}</select>
+      </div>
+      <section class="ws-object-tree" aria-label="Scene object hierarchy">${tree || '<div class="ws-objects-empty">No matching objects. Import a GLB, IFC, image or video in Assets, or create a stage object here.</div>'}</section>
+      <section class="ws-object-properties">
+        <div class="ws-objects-header"><div><strong>Properties</strong><span>${selected?escapeHtml(selected.label):'Select an object above or in the viewport'}</span></div>
+          <span class="ws-object-selected-type">${selected?escapeHtml(selected.kind.toUpperCase()):'SCENE'}</span>
+        </div>
+        ${selected?`
+          <div class="ws-object-property-heading">Transform <span>meters · degrees</span></div>
+          <div class="ws-object-inspector-grid">
+            ${[['X',selected.position[0]],['Y',selected.position[1]],['Z',selected.position[2]]].map(([axis,v])=>`<label>${axis}<input data-object-axis="${axis}" type="number" step="0.1" value="${v}" /></label>`).join('')}
+          </div>
+          <div class="ws-object-inspector-grid two-col">
+            <label>Rotation Y°<input id="wsObjectRotation" type="number" step="15" value="${selected.rotationYDeg}" /></label>
+            <label>Scale<input id="wsObjectScale" type="number" step="0.05" min="0.25" max="4" value="${selected.scale}" /></label>
+          </div>
+          <div class="ws-object-properties-row"><label><input type="checkbox" id="wsObjectVisible" ${selected.visible?'checked':''} /> Visible in scene</label><span>Object ID ${escapeHtml(selected.id.slice(0,9))}…</span></div>
+          ${selected.animationClips?.length?`<div class="ws-object-property-heading">Animations <span>${selected.animationClips.length} GLB clips</span></div><div class="ws-object-hint">Use the Animation inspector in Stage to play a clip, or add it to the CoPro timeline.</div>`:''}
+          ${selected.bimSummary?`<div class="ws-object-property-heading">BIM Classification</div><p class="ws-object-hint">${escapeHtml(selected.bimSummary.schema)} · ${selected.bimSummary.totalElements} elements</p>`:''}
+          <div class="ws-objects-actions"><button type="button" id="wsObjectsFocus">◎ Focus</button><button type="button" id="wsObjectsRotate">↻ Rotate 45°</button><button type="button" class="is-danger" id="wsObjectsDelete">Delete</button></div>
+        `:'<div class="ws-objects-empty">Click an object to edit its position, rotation, scale and visibility. Changes update the 3D viewport and project history.</div>'}
+      </section>`;
+    const search = container.querySelector('#wsObjectSearch') as HTMLInputElement;
+    search?.addEventListener('input', () => {
+      const cursor = search.selectionStart;
+      this.sceneSearch = search.value;
+      this.renderObjectsPanel(container);
+      const next = container.querySelector('#wsObjectSearch') as HTMLInputElement;
+      next?.focus();
+      try { if(cursor!==null)next.setSelectionRange(cursor,cursor); } catch {}
+    });
+    container.querySelector('#wsObjectsRefreshBtn')?.addEventListener('click',()=>this.renderObjectsPanel(container));
+    container.querySelector('#wsObjectQuickAdd')?.addEventListener('change',event=>{
+      const type=(event.target as HTMLSelectElement).value as SceneryPropType;
+      if(!type)return;
+      this.callbacks.onArmProp(type);
+      this.setArmedPlacement(SCENERY_PROP_OPTIONS.find(item=>item.type===type)?.label||type);
+      (event.target as HTMLSelectElement).value='';
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-scene-select]').forEach(button=>button.addEventListener('click',()=>this.callbacks.onSelectSceneItem(button.dataset.sceneSelect||'')));
+    container.querySelectorAll<HTMLButtonElement>('[data-scene-visibility]').forEach(button=>button.addEventListener('click',()=>{
+      const item=this.sceneItems.find(entry=>entry.id===button.dataset.sceneVisibility);
+      if(item)this.callbacks.onSetSceneItemVisibility(item.id,!item.visible);
+    }));
+    if(selected){
+      container.querySelectorAll<HTMLInputElement>('[data-object-axis]').forEach(input=>input.addEventListener('change',()=>{
+        const axis=input.dataset.objectAxis?.toLowerCase();
+        if(!axis||!Number.isFinite(input.valueAsNumber))return;
+        this.callbacks.onInspectorChange({ [axis]:input.valueAsNumber });
+      }));
+      (container.querySelector('#wsObjectRotation') as HTMLInputElement)?.addEventListener('change',event=>{
+        const value=(event.target as HTMLInputElement).valueAsNumber;
+        if(Number.isFinite(value))this.callbacks.onInspectorChange({rotationYDeg:value});
+      });
+      (container.querySelector('#wsObjectScale') as HTMLInputElement)?.addEventListener('change',event=>{
+        const value=(event.target as HTMLInputElement).valueAsNumber;
+        if(Number.isFinite(value)&&value>=.25&&value<=4)this.callbacks.onInspectorChange({scale:value});
+      });
+      (container.querySelector('#wsObjectVisible') as HTMLInputElement)?.addEventListener('change',event=>{
+        this.callbacks.onInspectorChange({visible:(event.target as HTMLInputElement).checked});
+      });
+      container.querySelector('#wsObjectsFocus')?.addEventListener('click',()=>this.callbacks.onFocusSelectedProp());
+      container.querySelector('#wsObjectsRotate')?.addEventListener('click',()=>this.callbacks.onRotateSelectedProp());
+      container.querySelector('#wsObjectsDelete')?.addEventListener('click',()=>this.callbacks.onDeleteSelectedProp());
     }
   }
 
@@ -2893,6 +3431,27 @@ export class MiniAgentSam {
     });
   }
 
+  private async importAssetsFromFiles(files: File[]): Promise<void> {
+    if (!files.length || this.assetImportBusy) return;
+    this.assetImportBusy = true;
+    this.assetImportReport = null;
+    this.assetImportPending = files.map(file => file.name);
+    if (this.activeTab === 'assets') this.renderBody();
+    try {
+      this.assetImportReport = await this.callbacks.onImportToLibrary(files);
+    } catch (error) {
+      this.assetImportReport = {
+        total: files.length,
+        succeeded: [],
+        failed: files.map(file => ({name: file.name, reason: error instanceof Error ? error.message : String(error)})),
+      };
+    } finally {
+      this.assetImportPending = [];
+      this.assetImportBusy = false;
+      if (this.activeTab === 'assets') this.renderBody();
+    }
+  }
+
   private renderAssetsPanel(container: HTMLElement): void {
     const query = this.assetSearch.trim().toLowerCase();
     const filtered = this.mediaAssets.filter((a) => {
@@ -2981,9 +3540,13 @@ export class MiniAgentSam {
                           a.id
                         )}">Place 3D</button>`;
 
+              const poster = a.category === 'video' ? a.extractedKeyframes?.[0]?.dataUrl :
+                a.category === 'image' ? (a.dataUrl || a.objectUrl) : undefined;
+              const icon = a.category==='model' || a.category==='bim' ? '⬡' : a.category==='audio' ? '♫' : a.category==='transcript' ? '≡' : '▣';
               return `
                 <div class="ws-asset-row-wrap">
                   <div class="ws-asset-row">
+                    <div class="ws-asset-thumb">${poster ? `<img src="${escapeHtml(poster)}" alt="" loading="lazy"/>` : `<span>${icon}</span>`}<small>${escapeHtml(a.category === 'model' ? '3D' : a.category.toUpperCase())}</small></div>
                     <div class="ws-asset-info">
                       <span class="ws-asset-name" title="${escapeHtml(a.name)}">${escapeHtml(
                         a.name
@@ -3002,7 +3565,7 @@ export class MiniAgentSam {
               `;
             })
             .join('')
-        : `<span class="ws-muted-note">No imported assets yet. Drop GLB/glTF, BIM (.ifc), OBJ, STL, FBX, DAE, Video, Audio, Transcripts, or Images above.</span>`;
+        : `<div class="ws-assets-empty"><strong>${this.mediaAssets.length ? 'No matching media' : 'Your asset library is empty'}</strong><span>${this.mediaAssets.length ? 'Try a different search or filter.' : 'Import a file above to see covers, metadata and actions here.'}</span></div>`;
 
     const tplQuery = this.templateSearch.trim().toLowerCase();
     const filteredTemplates = this.studioTemplates.filter((t) => {
@@ -3070,22 +3633,37 @@ export class MiniAgentSam {
             .join('')
         : `<span class="ws-muted-note">Save snapshots locally or export a portable .samscene.json bundle.</span>`;
 
-    const dropzoneContent = this.ingestProgress?.active
+    const ingestPct = this.ingestProgress ? Math.min(95, Math.max(12,
+      Math.round((this.ingestProgress.completed + 0.5) / Math.max(this.ingestProgress.total, 1) * 100))) : 0;
+    const dropzoneContent = this.assetImportBusy || this.ingestProgress?.active
       ? `
-        <div class="ws-dropzone-loading" id="wsDropzoneLoading">
-          <div class="ws-spinner" aria-hidden="true"></div>
-          <div class="ws-dropzone-copy">
-            <strong>Parsing ${escapeHtml(this.ingestProgress.currentFile)}</strong>
-            <span>${escapeHtml(this.ingestProgress.stage)} (${this.ingestProgress.completed + 1}/${this.ingestProgress.total})</span>
-          </div>
-        </div>
+        <span class="ws-asset-drop-icon is-busy" aria-hidden="true"><span class="ws-spinner"></span></span>
+        <span class="ws-dropzone-copy">
+          <strong>${this.ingestProgress?.currentFile ? `Importing ${escapeHtml(this.ingestProgress.currentFile)}` : 'Preparing imported assets…'}</strong>
+          <span>${this.ingestProgress ? `${escapeHtml(this.ingestProgress.stage)} · ${this.ingestProgress.completed + 1} / ${this.ingestProgress.total}` : `${this.assetImportPending.length} files queued`}</span>
+        </span>
+        <span class="ws-asset-drop-progress" aria-label="Import progress"><span style="width:${ingestPct}%"></span></span>
       `
       : `
-        <div class="ws-dropzone-copy">
-          <strong>Drag &amp; drop Video, GLB/glTF, BIM (.ifc), Images, or Audio</strong>
-          <span>Click to browse • Videos auto-sample keyframes for Gemini Scene Pack extraction</span>
-        </div>
+        <span class="ws-asset-drop-icon" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M20 16.58V19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2.42"/><path d="M5 13.25A5.5 5.5 0 0 1 6.65 4.4 7 7 0 0 1 19 9"/></svg>
+        </span>
+        <span class="ws-dropzone-copy">
+          <strong>Bring your media into SamScene</strong>
+          <span>Drop files here, or <span class="ws-asset-drop-browse">browse your device</span></span>
+          <span class="ws-asset-drop-hint">Import to library first · Place in 3D or add to timeline when ready</span>
+        </span>
+        <span class="ws-asset-drop-formats" aria-hidden="true"><span>Video</span><span>Images</span><span>3D / GLB</span><span>BIM</span><span>Audio</span></span>
       `;
+    const importFeedbackHtml = this.assetImportBusy
+      ? `<div class="ws-asset-import-feedback is-pending" role="status" aria-live="polite"><strong>Importing ${this.assetImportPending.length} file${this.assetImportPending.length === 1 ? '' : 's'}</strong><span>${this.assetImportPending.slice(0,3).map(escapeHtml).join(' · ')}${this.assetImportPending.length>3?' · …':''}</span></div>`
+      : this.assetImportReport
+        ? `<div class="ws-asset-import-feedback ${this.assetImportReport.failed.length ? 'has-errors' : 'is-success'}" role="status" aria-live="polite">
+            <div class="ws-row-between"><strong>${this.assetImportReport.failed.length ? `${this.assetImportReport.succeeded.length} imported · ${this.assetImportReport.failed.length} failed` : `${this.assetImportReport.succeeded.length} file${this.assetImportReport.succeeded.length === 1?'':'s'} imported`}</strong><button type="button" class="ws-mini-btn" id="wsDismissImportStatus" aria-label="Dismiss import results">×</button></div>
+            ${this.assetImportReport.succeeded.length ? `<span>${this.assetImportReport.succeeded.slice(0,4).map(escapeHtml).join(' · ')}${this.assetImportReport.succeeded.length>4?' · …':''}</span>` : ''}
+            ${this.assetImportReport.failed.length ? `<ul>${this.assetImportReport.failed.map(f=>`<li><strong>${escapeHtml(f.name)}</strong> ${escapeHtml(f.reason)}</li>`).join('')}</ul>` : ''}
+           </div>`
+        : '';
 
     const packHtml = this.latestScenePack
       ? `
@@ -3137,17 +3715,18 @@ export class MiniAgentSam {
       : '';
 
     container.innerHTML = `
-      <section class="ws-card">
-        <div class="ws-row-between">
-          <span class="ws-label">Multi-Format Asset Registry (${this.mediaAssets.length})</span>
-          <label class="ws-mini-btn ws-mini-accent" style="cursor:pointer;">
-            <input type="file" id="wsAssetLibInput" accept="${MULTI_FILE_ACCEPT}" multiple hidden />
+      <section class="ws-card ws-asset-library-card">
+        <div class="ws-row-between ws-asset-library-title">
+          <div class="ws-asset-library-heading"><span class="ws-label">Asset Library</span><span class="ws-muted-note">${this.mediaAssets.length} imported · Editable source media</span></div>
+          <label class="ws-mini-btn ws-mini-accent ws-asset-import-action ${this.assetImportBusy?'is-disabled':''}" style="cursor:pointer;">
+            <input type="file" id="wsAssetLibInput" accept="${MULTI_FILE_ACCEPT}" multiple hidden ${this.assetImportBusy?'disabled':''} />
             + Import
           </label>
         </div>
-        <div class="ws-dropzone ${this.ingestProgress?.active ? 'is-loading' : ''}" id="wsAssetsDropzone" role="button" tabindex="0" aria-label="Drop Video, GLB, glTF, BIM IFC, or studio media files">
+        <div class="ws-dropzone ws-assets-dropzone ${this.assetImportBusy || this.ingestProgress?.active ? 'is-loading' : ''}" id="wsAssetsDropzone" role="button" tabindex="${this.assetImportBusy?'-1':'0'}" aria-disabled="${this.assetImportBusy}" aria-busy="${this.assetImportBusy}" aria-label="Import media to the asset library: drop files or press Enter to browse">
           ${dropzoneContent}
         </div>
+        ${importFeedbackHtml}
         <input type="search" class="ws-input" id="wsAssetSearch" value="${escapeHtml(
           this.assetSearch
         )}" placeholder="Search models, BIM, audio, video, transcripts..." />
@@ -3254,39 +3833,43 @@ export class MiniAgentSam {
       </section>
     `;
 
-    const fileIn = container.querySelector('#wsAssetLibInput') as HTMLInputElement;
-    fileIn?.addEventListener('change', async () => {
+    const fileIn = container.querySelector('#wsAssetLibInput') as HTMLInputElement | null;
+    fileIn?.addEventListener('change', () => {
       const files = Array.from(fileIn.files || []);
-      if (files.length > 0) await this.callbacks.onImportFiles(files);
       fileIn.value = '';
+      void this.importAssetsFromFiles(files);
+    });
+
+    container.querySelector('#wsDismissImportStatus')?.addEventListener('click', () => {
+      this.assetImportReport = null;
+      this.renderBody();
     });
 
     const dropzone = container.querySelector('#wsAssetsDropzone') as HTMLDivElement | null;
-    dropzone?.addEventListener('click', () => fileIn?.click());
-    dropzone?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        fileIn?.click();
-      }
+    const browse = () => { if (!this.assetImportBusy) fileIn?.click(); };
+    dropzone?.addEventListener('click', browse);
+    dropzone?.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); browse(); }
     });
-    dropzone?.addEventListener('dragenter', (e) => {
-      e.preventDefault();
+    dropzone?.addEventListener('dragenter', event => {
+      if (this.assetImportBusy || !event.dataTransfer?.types.includes('Files')) return;
+      event.preventDefault();
       dropzone.classList.add('is-drag-over');
     });
-    dropzone?.addEventListener('dragover', (e) => {
-      e.preventDefault();
+    dropzone?.addEventListener('dragover', event => {
+      if (this.assetImportBusy || !event.dataTransfer?.types.includes('Files')) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect='copy';
       dropzone.classList.add('is-drag-over');
     });
-    dropzone?.addEventListener('dragleave', () => {
-      dropzone.classList.remove('is-drag-over');
+    dropzone?.addEventListener('dragleave', event => {
+      if (!event.relatedTarget || !dropzone.contains(event.relatedTarget as Node)) dropzone.classList.remove('is-drag-over');
     });
-    dropzone?.addEventListener('drop', async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    dropzone?.addEventListener('drop', event => {
+      event.preventDefault(); event.stopPropagation();
       dropzone.classList.remove('is-drag-over');
       this.setDropOverlayVisible(false);
-      const files = Array.from(e.dataTransfer?.files || []);
-      if (files.length > 0) await this.callbacks.onImportFiles(files);
+      void this.importAssetsFromFiles(Array.from(event.dataTransfer?.files || []));
     });
 
     const searchEl = container.querySelector('#wsAssetSearch') as HTMLInputElement;

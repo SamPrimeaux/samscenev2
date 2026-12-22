@@ -29,6 +29,11 @@ import {
   synthesizeSpeech,
 } from './services/ttsService.ts';
 import { CameraDirector } from './studio/cameraDirector.ts';
+import { SceneTimelineSession } from './agent/sceneTimeline.ts';
+import { mountSceneTimelineDock, type TimelineController, type TimelineAsset } from './agent/SceneTimelineDock.tsx';
+import type { CoProClip } from '@inneranimalmedia/copro-project';
+import { createWorld3DRenderer, type World3DFrame } from '@inneranimalmedia/copro-render/world3d';
+import { mountSamSceneCreativeDock, type CreativeDockController } from './agent/SamSceneCreativeDock.tsx';
 import { STAGE_POSITION, StudioStage } from './studio/environment.ts';
 import { SceneryManager } from './studio/scenery.ts';
 import { SpatialBrush } from './studio/sculptBrush.ts';
@@ -51,6 +56,7 @@ import type {
   SkySceneConfig,
   SkyTriggerMode,
   StudioMediaAsset,
+  StudioImportReport,
   StudioSubjectId,
   StudioTemplateRecord,
   TransitionType,
@@ -119,6 +125,12 @@ export class StudioApp extends xb.Script {
 
   // Web creative studio shell, showcase & flexible side container
   private miniSam!: MiniAgentSam;
+  private creativeDock?: CreativeDockController;
+  private timelineSession?: SceneTimelineSession;
+  private timelineDock?: TimelineController;
+  private world3DRenderer?: ReturnType<typeof createWorld3DRenderer>;
+  private activeWorldBeatId: string | null = null;
+  private timelineMediaPreview?: { root: HTMLDivElement; video: HTMLVideoElement; image: HTMLImageElement; label: HTMLSpanElement; assetId: string };
   private showcase!: PrimeTechShowcase;
 
   private activeSubjectId: StudioSubjectId = 'primetech-cadmesh';
@@ -159,7 +171,10 @@ export class StudioApp extends xb.Script {
 
     this.scenery = new SceneryManager(this.stage.materials, this.stage.textures, {
       onSelectionChange: (_item, count) => {
+        this.miniSam?.syncSceneItems(this.scenery.serializeItems());
         this.miniSam?.syncSelection(this.scenery.getSelectedObjectDetails(), count);
+        this.timelineDock?.refresh();
+        this.creativeDock?.setSceneSelection(this.scenery.getSelectedObjectDetails());
       },
       onPlacementComplete: () => {
         this.miniSam?.setArmedPlacement(null);
@@ -167,6 +182,8 @@ export class StudioApp extends xb.Script {
         this.recordProjectMutation();
       },
       onMutation: () => {
+        this.miniSam?.syncSceneItems(this.scenery.serializeItems());
+        this.timelineDock?.refresh();
         this.recordProjectMutation();
       },
     });
@@ -185,6 +202,8 @@ export class StudioApp extends xb.Script {
 
     this.setupXrSpatialUi();
     this.setupMiniAgentSam();
+    this.miniSam.syncSceneItems(this.scenery.serializeItems());
+    this.timelineSession = new SceneTimelineSession(this.miniSam.getStoryboardBeats());
     this.setupPrimeTechShowcase();
     this.mountCanvasIntoViewport();
     this.attachCanvasInteractions();
@@ -235,6 +254,61 @@ export class StudioApp extends xb.Script {
       this.projectService.canUndo(),
       this.projectService.canRedo()
     );
+    // Mount the existing React workbench components only after the saved scene is restored.
+    this.creativeDock = mountSamSceneCreativeDock({
+      viewport: this.miniSam.getViewportElement(),
+      getStory: () => this.miniSam.getStoryboardBeats(),
+      applyStory: (story) => {
+        this.movieRunToken++; // stop any in-progress walkthrough before changing its clips
+        this.miniSam.setStoryboardBeats(story.beats, story.activeBeatIndex);
+        this.timelineSession?.syncStory(story);
+        this.timelineDock?.refresh();
+        this.recordProjectMutation();
+      },
+      applySceneObject: (objectId, patch) => {
+        if (this.scenery.getSelectedObjectDetails()?.id !== objectId)
+          throw new Error('Selected scene object has changed.');
+        this.scenery.setSelectedTransform(patch);
+      },
+    });
+    this.creativeDock.setSceneSelection(this.scenery.getSelectedObjectDetails());
+    this.timelineDock = mountSceneTimelineDock({
+      viewport: this.miniSam.getViewportElement(),
+      session: this.timelineSession!,
+      getAssets: () => this.mediaAssets
+        .filter(asset => ['model','bim','video','audio','image'].includes(asset.category))
+        .map((asset): TimelineAsset => ({
+          id: asset.id, name: asset.name,
+          kind: asset.category as TimelineAsset['kind'], durationSec: asset.durationSec,
+          animationNames: asset.animationClipNames,
+          animationDurations: asset.runtimeAnimations?.map(clip => clip.duration),
+          posterUrl: asset.extractedKeyframes?.[0]?.dataUrl || (asset.category === 'image' ? (asset.dataUrl || asset.objectUrl) : undefined),
+          frames: asset.extractedKeyframes?.map(frame => frame.dataUrl),
+          width: asset.width,
+          height: asset.height,
+        })),
+      getSelection: () => this.scenery.getSelectedObjectDetails(),
+      getObjectAnimations: (objectId) => this.scenery.getAllItems()
+        .find(item => item.id === objectId)?.animations?.map((clip, index) => clip.name || `Animation ${index + 1}`) || [],
+      onStoryChanged: (beats, activeIndex) => {
+        this.movieRunToken++;
+        this.miniSam.setStoryboardBeats(beats, activeIndex);
+        this.creativeDock?.refreshFromScene();
+      },
+      onPersist: () => this.recordProjectMutation(),
+      onPreviewCue: (clip, playing, offsetSeconds) => this.previewTimelineCue(clip, playing, offsetSeconds),
+      onRenderFrame: (timeUs, playing) => this.renderCoProWorldFrame(timeUs, playing),
+      onExportWorldVideo: (onProgress) => this.exportCoProWorldVideo(onProgress),
+      onStopCue: () => {
+        this.activeWorldBeatId = null;
+        this.scenery.endCoProWorldRender();
+        this.clearTimelineMediaPreview();
+        this.scenery.pauseSelectedTimelineMedia();
+        this.audioEngine.stop();
+      },
+      onPlaceAsset: (assetId) => this.handlePlaceMediaAsset(assetId),
+      onImportFiles: (files) => this.handleImportFiles(files, undefined, { placement: 'library' }),
+    });
     void this.refreshStudioTemplates();
 
     this.audioEngine.playStudioCue('ready');
@@ -248,7 +322,8 @@ export class StudioApp extends xb.Script {
       if (!renderer || !targetHost) return;
       const camera = xb.core.camera as THREE.PerspectiveCamera | undefined;
       const w = Math.max(1, Math.floor(targetHost.clientWidth));
-      const h = Math.max(1, Math.floor(targetHost.clientHeight));
+      const reserve = targetHost.classList.contains('ws-timeline-expanded') ? Number.parseFloat(getComputedStyle(targetHost).getPropertyValue('--ws-timeline-reserve')) || 0 : 0;
+      const h = Math.max(1, Math.floor(targetHost.clientHeight - reserve));
       if (camera && 'aspect' in camera) {
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
@@ -302,7 +377,8 @@ export class StudioApp extends xb.Script {
       if (xb.core.renderer?.xr?.isPresenting) return;
       const camera = xb.core.camera as THREE.PerspectiveCamera | undefined;
       const w = Math.max(1, Math.floor(host.clientWidth));
-      const h = Math.max(1, Math.floor(host.clientHeight));
+      const reserve = host.classList.contains('ws-timeline-expanded') ? Number.parseFloat(getComputedStyle(host).getPropertyValue('--ws-timeline-reserve')) || 0 : 0;
+      const h = Math.max(1, Math.floor(host.clientHeight - reserve));
       if (w <= 1 || h <= 1) return;
       if (camera && 'aspect' in camera) {
         camera.aspect = w / h;
@@ -418,6 +494,7 @@ export class StudioApp extends xb.Script {
         this.scenery.clearArmedPlacement();
       },
       onImportFiles: (files) => this.handleImportFiles(files),
+      onImportToLibrary: (files) => this.handleImportFiles(files, undefined, {placement:'library'}),
       onPlaceMediaAsset: (assetId) => this.handlePlaceMediaAsset(assetId),
       onArmImageInScene: (asset) => {
         this.scenery.armImagePlacement(asset);
@@ -425,6 +502,11 @@ export class StudioApp extends xb.Script {
       onPlayMediaAudio: (assetId) => this.handlePlayMediaAudio(assetId),
       onApplyTranscript: (assetId, asBeats) => this.handleApplyTranscript(assetId, asBeats),
       onRemoveMediaAsset: (assetId) => this.handleRemoveMediaAsset(assetId),
+      onSelectSceneItem: (id) => this.scenery.selectItem(id),
+      onSetSceneItemVisibility: (id, visible) => {
+        this.scenery.selectItem(id);
+        this.scenery.setSelectedTransform({ visible });
+      },
       onInspectorChange: (patch) => {
         this.scenery.setSelectedTransform(patch);
       },
@@ -512,7 +594,11 @@ export class StudioApp extends xb.Script {
       },
       onUndo: () => this.handleUndo(),
       onRedo: () => this.handleRedo(),
-      onProjectStateChange: () => this.recordProjectMutation(),
+      onProjectStateChange: () => {
+        this.timelineSession?.syncStory(this.miniSam.getStoryboardBeats());
+        this.timelineDock?.refresh();
+        this.recordProjectMutation();
+      },
       onEnterXr: () => this.handleEnterXr(),
       onSelectBrushPbrPreset: (presetId) => this.handleSelectBrushPbrPreset(presetId),
       onStartPbrDrag: (presetId) => {
@@ -913,6 +999,7 @@ export class StudioApp extends xb.Script {
       movieTitle: story.movieTitle,
       beats: story.beats,
       activeBeatIndex: story.activeBeatIndex,
+      coproTimeline: this.timelineSession?.serialized,
       voiceState: voice,
       sceneryItems: this.scenery.serializeItems(),
       savedImages,
@@ -988,11 +1075,21 @@ export class StudioApp extends xb.Script {
 
       if (Array.isArray(manifest.sceneryItems)) {
         this.scenery.restoreSerializedItems(manifest.sceneryItems, this.mediaAssets);
+        this.miniSam.syncSceneItems(this.scenery.serializeItems());
       }
 
       this.miniSam.setMovieTitle(manifest.movieTitle || manifest.projectName);
       if (Array.isArray(manifest.beats) && manifest.beats.length > 0) {
         this.miniSam.setStoryboardBeats(manifest.beats, manifest.activeBeatIndex || 0);
+      }
+      if (this.timelineSession) {
+        try {
+          this.timelineSession.restore(manifest.coproTimeline, this.miniSam.getStoryboardBeats());
+        } catch (error) {
+          console.warn('Could not restore CoPro timeline; keeping the SamScene storyboard.', error);
+          this.timelineSession.restore(undefined, this.miniSam.getStoryboardBeats());
+        }
+        this.timelineDock?.refresh();
       }
       if (manifest.voiceState) {
         this.audioEngine.setVolume(manifest.voiceState.volume ?? 0.92);
@@ -1075,10 +1172,12 @@ export class StudioApp extends xb.Script {
 
   private async handleImportFiles(
     files: File[],
-    dropFloorPoint?: THREE.Vector3
-  ): Promise<void> {
+    dropFloorPoint?: THREE.Vector3,
+    options: { placement?: 'scene' | 'library' } = {}
+  ): Promise<StudioImportReport> {
     const total = files.length;
-    if (total === 0) return;
+    const report: StudioImportReport = {total, succeeded: [], failed: []};
+    if (total === 0) return report;
 
     const yieldToPaint = () =>
       new Promise<void>((resolve) => {
@@ -1112,6 +1211,7 @@ export class StudioApp extends xb.Script {
             this.applyManifest(manifest, true);
             this.audioEngine.playStudioCue('ready');
             this.miniSam.showToast(`Opened SamScene project: ${manifest.projectName}`);
+            report.succeeded.push(file.name);
             continue;
           }
 
@@ -1137,6 +1237,7 @@ export class StudioApp extends xb.Script {
               this.miniSam.showToast(
                 `Loaded portable IAMScene v1: "${doc.name}" (${doc.nodes?.length || 0} nodes).`
               );
+              report.succeeded.push(file.name);
               continue;
             }
           }
@@ -1159,6 +1260,7 @@ export class StudioApp extends xb.Script {
                 }
                 this.audioEngine.playStudioCue('ready');
                 this.miniSam.showToast(`Loaded IAMScene document: ${doc.name}`);
+                report.succeeded.push(file.name);
                 continue;
               }
               if (parsed && parsed.version === 1 && Array.isArray(parsed.beats)) {
@@ -1167,6 +1269,7 @@ export class StudioApp extends xb.Script {
                 this.applyManifest(manifest, true);
                 this.audioEngine.playStudioCue('ready');
                 this.miniSam.showToast(`Opened SamScene project: ${manifest.projectName}`);
+                report.succeeded.push(file.name);
                 continue;
               }
             } catch {
@@ -1175,7 +1278,7 @@ export class StudioApp extends xb.Script {
           }
 
           const asset = await ingestStudioFile(file, this.audioEngine, setStage);
-          setStage('Registering in Asset Registry & staging 3D scene...');
+          setStage(options.placement === 'library' ? 'Registering media and generating timeline covers...' : 'Registering in Asset Registry & staging 3D scene...');
           this.mediaAssets.unshift(asset);
           this.miniSam.syncMediaAssets(this.mediaAssets);
 
@@ -1186,6 +1289,12 @@ export class StudioApp extends xb.Script {
                 dropFloorPoint.z + Math.floor(idx / 3) * 0.65
               )
             : undefined;
+
+          if (options.placement === 'library') {
+            this.miniSam.showToast(`Imported to media library: ${asset.name}`);
+            report.succeeded.push(file.name);
+            continue;
+          }
 
           if (asset.category === 'image' && asset.dataUrl) {
             const item = this.scenery.placeImageBackdrop(
@@ -1239,15 +1348,17 @@ export class StudioApp extends xb.Script {
           } else if (asset.category === 'transcript') {
             this.handleApplyTranscript(asset.id, false);
           }
+          report.succeeded.push(file.name);
         } catch (err) {
-          this.miniSam.showToast(
-            err instanceof Error ? err.message : `Failed to import ${file.name}`
-          );
+          const reason=err instanceof Error ? err.message : String(err);
+          report.failed.push({name:file.name, reason});
+          this.miniSam.showToast(`Failed to import ${file.name}: ${reason}`);
         }
       }
     } finally {
       this.miniSam.setIngestionProgress(null);
     }
+    return report;
   }
 
   private handlePlaceMediaAsset(assetId: string): void {
@@ -1923,6 +2034,155 @@ export class StudioApp extends xb.Script {
     };
   }
 
+  /** CoPro owns the 3D evaluation/render clock. Three/XRBlocks is its GPU backend. */
+  private getCoProWorldRenderer(): ReturnType<typeof createWorld3DRenderer> {
+    if (this.world3DRenderer) return this.world3DRenderer;
+    const renderer = xb.core.renderer;
+    const canvas = renderer && 'domElement' in renderer ? renderer.domElement : null;
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error('Three.js GPU canvas is not available.');
+    this.world3DRenderer = createWorld3DRenderer({
+      canvas,
+      applyFrame: (frame: World3DFrame) => {
+        const shot = frame.scenes[0];
+        if (shot && shot.clipId !== this.activeWorldBeatId) {
+          this.activeWorldBeatId = shot.clipId;
+          const beat = this.timelineSession?.story.beats.find(item => item.id === shot.clipId);
+          if (beat) this.applyBeatVisuals(beat);
+        }
+        this.scenery.sampleCoProWorldFrame(frame);
+      },
+      onFrame: () => new Promise<void>(resolve => requestAnimationFrame(() => resolve())),
+    });
+    return this.world3DRenderer;
+  }
+
+  private clearTimelineMediaPreview(): void {
+    if (!this.timelineMediaPreview) return;
+    this.timelineMediaPreview.video.pause();
+    this.timelineMediaPreview.root.hidden = true;
+  }
+
+  /** Display original imported video/images as the editing monitor, while preserving
+   * SamScene's Three.js viewport underneath for 3D object and camera tracks. */
+  private updateTimelineMediaPreview(timeUs: number, playing: boolean): void {
+    if (!this.timelineSession) return;
+    const active = this.timelineSession.project.tracks
+      .filter(track => track.visible !== false && !track.muted)
+      .flatMap(track => track.clips)
+      .filter(clip => !clip.muted && clip.startUs <= timeUs && timeUs < clip.startUs + clip.durationUs &&
+        clip.metadata?.sourceKind === 'samscene-timeline-cue' &&
+        ['video', 'image'].includes((clip.metadata.sceneCue as {kind?:string}|undefined)?.kind || ''))
+      .sort((a,b) => b.startUs - a.startUs)[0];
+    const asset = active && this.mediaAssets.find(item => item.id === active.assetId);
+    const source = asset?.objectUrl || asset?.dataUrl;
+    if (!active || !asset || !source) { this.clearTimelineMediaPreview(); return; }
+    if (!this.timelineMediaPreview) {
+      const root = document.createElement('div');
+      root.className = 'ws-timeline-media-preview';
+      root.setAttribute('aria-label', 'Editing monitor for imported video and images');
+      const label = document.createElement('span');
+      label.className = 'ws-timeline-media-preview-label';
+      const video = document.createElement('video');
+      video.className = 'ws-timeline-media-video';
+      video.playsInline = true;
+      video.preload = 'auto';
+      const image = document.createElement('img');
+      image.className = 'ws-timeline-media-image';
+      image.alt = '';
+      root.append(label,video,image);
+      this.miniSam.getViewportElement().append(root);
+      this.timelineMediaPreview = {root,video,image,label,assetId:''};
+    }
+    const view=this.timelineMediaPreview;
+    view.root.hidden=false;
+    view.label.textContent=`${asset.category.toUpperCase()} · ${asset.name}`;
+    const isVideo=asset.category==='video';
+    view.video.hidden=!isVideo;
+    view.image.hidden=isVideo;
+    if(view.assetId!==asset.id){
+      view.video.pause();
+      if(isVideo){view.video.src=source;view.video.load();}
+      else{view.image.src=source;}
+      view.assetId=asset.id;
+    }
+    const transform=active.metadata?.transform as {scale?:number;x?:number;y?:number;rotation?:number;opacity?:number}|undefined;
+    const visibleMedia=isVideo?view.video:view.image;
+    visibleMedia.style.transform=`translate(${transform?.x||0}px,${transform?.y||0}px) rotate(${transform?.rotation||0}deg) scale(${transform?.scale||1})`;
+    visibleMedia.style.opacity=String(transform?.opacity??1);
+    if(isVideo){
+      const clipSeconds=Math.max(0, Math.min(asset.durationSec||Infinity,
+        (active.inUs + (timeUs - active.startUs) * active.playbackRate) / 1_000_000));
+      if (view.video.readyState>=1 && Math.abs(view.video.currentTime-clipSeconds)>.18) {
+        try {view.video.currentTime=clipSeconds;} catch { /* Metadata may still be loading. */ }
+      }
+      view.video.muted=active.volume<=0;
+      view.video.volume=Math.max(0,Math.min(1,active.volume));
+      view.video.playbackRate=Math.max(.25,Math.min(4,active.playbackRate));
+      if(playing && view.video.paused) void view.video.play().catch(()=>{});
+      if(!playing && !view.video.paused) view.video.pause();
+    }
+  }
+
+  private async renderCoProWorldFrame(timeUs: number, playing = false): Promise<void> {
+    if (!this.timelineSession) return;
+    this.updateTimelineMediaPreview(timeUs, playing);
+    await this.getCoProWorldRenderer().renderFrame(this.timelineSession.project, timeUs);
+  }
+
+  private async exportCoProWorldVideo(onProgress?: (progress: number) => void): Promise<void> {
+    if (!this.timelineSession) throw new Error('No CoPro timeline to export.');
+    try {
+      const output = await this.getCoProWorldRenderer().record(this.timelineSession.project, {
+        frameRate: Math.min(60, this.timelineSession.project.canvas.frameRate || 30),
+        onProgress,
+      });
+      const url = URL.createObjectURL(output.blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${this.timelineSession.project.title.replace(/[^a-zA-Z0-9-_]+/g, '-') || 'samscene'}-3d.webm`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      this.miniSam.showToast(`CoPro exported ${output.frameCount || '?'} rendered 3D frames (${output.blob.size.toLocaleString()} bytes).`);
+    } finally {
+      this.activeWorldBeatId = null;
+      this.scenery.endCoProWorldRender();
+    }
+  }
+
+  /** Preview a CoPro timeline clip through its real SamScene runtime owner. */
+  private previewTimelineCue(clip: CoProClip, playing: boolean, offsetSeconds: number): void {
+    const metadata = clip.metadata || {};
+    if (metadata.sourceKind === 'samscene-storyboard') {
+      const beat = this.timelineSession?.story.beats.find(item => item.id === clip.id);
+      if (!beat) return;
+      this.applyBeatVisuals(beat);
+      this.miniSam.setSubtitle(`${beat.title} — ${beat.script}`);
+      if (playing && beat.audioAssetId && clip.volume > 0) this.handlePlayMediaAudio(beat.audioAssetId);
+      return;
+    }
+    if (metadata.sourceKind !== 'samscene-timeline-cue') return;
+    const cue = metadata.sceneCue as {
+      kind?: string; objectId?: string; animationIndex?: number; title?: string;
+    } | undefined;
+    if (!cue) return;
+    if (cue.kind === 'scene-object') return; // Driven by CoProWorld3DRenderer.
+    if (cue.kind === 'audio') {
+      if (playing && clip.volume > 0) this.handlePlayMediaAudio(clip.assetId);
+      return;
+    }
+    if (cue.kind === 'video' || cue.kind === 'image') {
+      const item = this.scenery.serializeItems().find(entry => entry.assetId === clip.assetId);
+      if (!item) {
+        if (playing) this.miniSam.showToast(`Place ${cue.title || 'the media'} in the scene to preview it.`);
+        return;
+      }
+      this.scenery.selectItem(item.id);
+      if (cue.kind === 'video') this.scenery.previewSelectedVideo(offsetSeconds, playing);
+    }
+  }
+
   private async playMovie(beats: MovieBeat[], startIndex = 0): Promise<void> {
     if (beats.length === 0) return;
     const token = ++this.movieRunToken;
@@ -2574,6 +2834,12 @@ export class StudioApp extends xb.Script {
     }
     this.mediaAssets = [];
     this.cameraDirector.dispose();
+    this.timelineMediaPreview?.video.pause();
+    this.timelineMediaPreview?.root.remove();
+    this.timelineMediaPreview = undefined;
+    this.scenery.endCoProWorldRender();
+    this.timelineDock?.dispose();
+    this.creativeDock?.dispose();
     this.miniSam?.dispose();
     this.showcase?.dispose();
     this.audioEngine.dispose();

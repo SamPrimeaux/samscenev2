@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import * as xb from 'xrblocks';
+import type { World3DFrame } from '@inneranimalmedia/copro-render/world3d';
 import type {
   AudioLevels,
   BimSummary,
@@ -14,6 +15,7 @@ import type {
 } from '../types.ts';
 import { buildProceduralCharacterRig } from './characterRig.ts';
 import { STAGE_POSITION } from './environment.ts';
+import { SCENERY_PROP_OPTIONS } from '../constants.ts';
 import type { StudioMaterialLibrary } from './materials.ts';
 import type { StudioTextureSet } from './textures.ts';
 
@@ -54,6 +56,8 @@ export class SceneryManager extends xb.Script {
   private propsRoot = new THREE.Group();
   private items: PlacedPropItem[] = [];
   private selectedId: string | null = null;
+  private coproRenderBase: Map<string, { position: THREE.Vector3; rotationY: number; scale: THREE.Vector3; visible: boolean }> | null = null;
+  private coproActiveAnimations = new Map<string, number>();
   private armedPlacement:
     | { kind: 'prop'; propType: SceneryPropType }
     | { kind: 'image'; asset: DroppedImageAsset }
@@ -232,6 +236,120 @@ export class SceneryManager extends xb.Script {
     item.animationPlaying = !item.animationPlaying;
     action.paused = !item.animationPlaying;
     this.onSelectionChange?.(item, this.items.length);
+  }
+
+  /** Sample or play the real GLB AnimationMixer, driven by a CoPro scene cue. */
+  public previewSelectedAnimation(index: number, offsetSeconds: number, playing: boolean, speed = 1): boolean {
+    const item = this.getSelectedItem();
+    if (!item?.mixer || !item.animations?.[index]) return false;
+    item.mixer.stopAllAction();
+    item.activeClipIndex = index;
+    const clip = item.animations[index];
+    const action = item.mixer.clipAction(clip);
+    action.reset();
+    action.time = Math.max(0, Math.min(clip.duration || 0, offsetSeconds));
+    action.setEffectiveTimeScale(Number.isFinite(speed) && speed > 0 ? speed : 1);
+    action.play();
+    action.paused = !playing;
+    item.animationPlaying = playing;
+    item.mixer.update(0);
+    this.onSelectionChange?.(item, this.items.length);
+    return true;
+  }
+
+  /** Preview media already placed in the scene; never fabricate missing assets. */
+  public previewSelectedVideo(offsetSeconds: number, playing: boolean): boolean {
+    const item = this.getSelectedItem();
+    if (!item?.videoEl) return false;
+    if (Number.isFinite(item.videoEl.duration) && item.videoEl.duration > 0)
+      item.videoEl.currentTime = Math.min(Math.max(0, offsetSeconds), item.videoEl.duration);
+    if (playing) void item.videoEl.play().catch(() => {});
+    else item.videoEl.pause();
+    this.onSelectionChange?.(item, this.items.length);
+    return true;
+  }
+
+  public pauseSelectedTimelineMedia(): void {
+    const item = this.getSelectedItem();
+    if (item?.mixer && item.animationPlaying && item.animations?.length) {
+      const index = item.activeClipIndex ?? 0;
+      const animation = item.animations[index];
+      if (animation) item.mixer.clipAction(animation).paused = true;
+      item.animationPlaying = false;
+    }
+    if (item?.videoEl) item.videoEl.pause();
+    this.onSelectionChange?.(item ?? null, this.items.length);
+  }
+
+  /** CoPro's 3D compositor controls all objects at arbitrary timestamps. This is a
+   * temporary render layer: authoring transforms are restored when preview stops. */
+  public beginCoProWorldRender(): void {
+    if (this.coproRenderBase) return;
+    this.coproRenderBase = new Map(this.items.map(item => [item.id, {
+      position: item.group.position.clone(),
+      rotationY: item.group.rotation.y,
+      scale: item.group.scale.clone(),
+      visible: item.group.visible,
+    }]));
+    this.coproActiveAnimations.clear();
+  }
+
+  public sampleCoProWorldFrame(frame: World3DFrame): void {
+    this.beginCoProWorldRender();
+    for (const item of this.items) {
+      const base = this.coproRenderBase?.get(item.id);
+      if (!base) continue;
+      item.group.position.copy(base.position);
+      item.group.rotation.y = base.rotationY;
+      item.group.scale.copy(base.scale);
+      item.group.visible = base.visible;
+    }
+    for (const sample of frame.objects) {
+      if (!sample.objectId) continue;
+      const item = this.items.find(candidate => candidate.id === sample.objectId);
+      if (!item) continue;
+      const t = sample.transform;
+      if (t.x !== undefined) item.group.position.x = t.x;
+      if (t.y !== undefined) item.group.position.y = t.y;
+      if (t.z !== undefined) item.group.position.z = t.z;
+      if (t.rotationYDeg !== undefined) item.group.rotation.y = t.rotationYDeg * Math.PI / 180;
+      if (t.scale !== undefined) item.group.scale.setScalar(t.scale);
+      item.group.visible = sample.visible;
+      const index = sample.animationIndex;
+      if (index !== undefined && item.mixer && item.animations?.[index]) {
+        if (this.coproActiveAnimations.get(item.id) !== index) {
+          item.mixer.stopAllAction();
+          const action = item.mixer.clipAction(item.animations[index]);
+          action.reset().play();
+          this.coproActiveAnimations.set(item.id,index);
+        }
+        const sourceSeconds = sample.sourceSeconds;
+        item.mixer.setTime(sourceSeconds);
+        // CoPro's absolute time is authoritative; don't run another autonomous clock.
+        item.animationPlaying = false;
+      }
+    }
+    this.updateSelectionRing();
+  }
+
+  public endCoProWorldRender(): void {
+    if (!this.coproRenderBase) return;
+    for (const item of this.items) {
+      const base=this.coproRenderBase.get(item.id);
+      if (base) {
+        item.group.position.copy(base.position);
+        item.group.rotation.y=base.rotationY;
+        item.group.scale.copy(base.scale);
+        item.group.visible=base.visible;
+      }
+      if (this.coproActiveAnimations.has(item.id)) {
+        item.mixer?.stopAllAction();
+        item.animationPlaying=false;
+      }
+    }
+    this.coproRenderBase=null;
+    this.coproActiveAnimations.clear();
+    this.updateSelectionRing();
   }
 
   public getExportGroup(): THREE.Group {
@@ -696,13 +814,8 @@ export class SceneryManager extends xb.Script {
       const pos = new THREE.Vector3(entry.position[0], entry.position[1], entry.position[2]);
       let created: PlacedPropItem | null = null;
 
-      if (
-        entry.kind === 'pine' ||
-        entry.kind === 'boulders' ||
-        entry.kind === 'lantern' ||
-        entry.kind === 'arch'
-      ) {
-        created = this.placePropAt(entry.kind, pos, entry.rotationY, false);
+      if (SCENERY_PROP_OPTIONS.some(item=>item.type===entry.kind)) {
+        created = this.placePropAt(entry.kind as SceneryPropType, pos, entry.rotationY, false);
       } else if (entry.kind === 'character' && entry.characterSpec) {
         created = this.placeCharacterRig(entry.characterSpec, pos, false);
       } else if (entry.kind === 'image' && entry.imageDataUrl) {
@@ -842,7 +955,26 @@ export class SceneryManager extends xb.Script {
 
     let label = 'Prop';
 
-    if (type === 'pine') {
+    if (['cube','sphere','cylinder','cone','plane','torus','pyramid','icosahedron','dodecahedron','torus-knot'].includes(type)) {
+      const geometry:THREE.BufferGeometry =
+        type==='cube' ? new THREE.BoxGeometry(.72,.72,.72) :
+        type==='sphere' ? new THREE.SphereGeometry(.43,32,24) :
+        type==='cylinder' ? new THREE.CylinderGeometry(.35,.35,.75,32) :
+        type==='cone' ? new THREE.ConeGeometry(.42,.8,32) :
+        type==='plane' ? new THREE.PlaneGeometry(1,1) :
+        type==='torus' ? new THREE.TorusGeometry(.34,.13,18,48) :
+        type==='pyramid' ? new THREE.ConeGeometry(.44,.8,4) :
+        type==='icosahedron' ? new THREE.IcosahedronGeometry(.45,0) :
+        type==='dodecahedron' ? new THREE.DodecahedronGeometry(.44,0) :
+        new THREE.TorusKnotGeometry(.29,.11,96,12);
+      if(type==='plane')geometry.rotateX(-Math.PI/2);
+      const mesh=new THREE.Mesh(track(geometry),this.materials.heroMetal);
+      mesh.position.y=type==='plane'?.025:.5;
+      mesh.castShadow=type!=='plane';
+      mesh.receiveShadow=true;
+      group.add(mesh);
+      label=SCENERY_PROP_OPTIONS.find(option=>option.type===type)?.label||type;
+    } else if (type === 'pine') {
       label = 'Cypress Pine';
       const trunkGeo = track(new THREE.CylinderGeometry(0.025, 0.048, 0.34, 12));
       const trunk = new THREE.Mesh(trunkGeo, this.materials.walnutWood);

@@ -1,0 +1,38 @@
+.ws-viewport { position: relative; }
+.ws-creative-dock-mount[hidden] { display: none !important; }
+.ws-creative-dock-mount {
+  position: absolute; right: 12px; top: 54px; bottom: 54px;
+  width: min(410px, calc(100% - 24px)); display: flex; flex-direction: column;
+  background: var(--surface, #191b20); color: var(--text, #e5e7eb);
+  border: 1px solid var(--line, #42454f); border-radius: 12px;
+  z-index: 48; overflow: hidden; box-shadow: 0 16px 48px #0009;
+  font: 12px/1.4 Inter, system-ui, sans-serif;
+}
+.ws-copro-tools { padding: 12px; border-bottom: 1px solid #ffffff25; flex: 0 0 auto; }
+.ws-copro-header { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.ws-copro-header strong { font-size: 13px; }
+.ws-copro-header span, .ws-copro-tools p { font-size: 11px; color: #aeb4c0; }
+.ws-copro-tools p { margin: 8px 0; }
+.ws-copro-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 7px 0; }
+.ws-copro-actions button, .ws-copro-actions select {
+  color: inherit; background: #292c36; border: 1px solid #484b54;
+  border-radius: 6px; padding: 6px 8px; font: inherit; cursor: pointer;
+}
+.ws-copro-actions button:hover { border-color: #9da1b4; }
+.ws-copro-actions button:disabled { opacity: .35; cursor: not-allowed; }
+.ws-copro-actions select { flex: 1; min-width: 140px; }
+.ws-copro-state { color: #b1d6dc; font-size: 11px; display: block; margin-top: 8px; }
+.ws-copro-composer { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+.ws-copro-composer .as-contextual-composer { width: 100%; flex: 1; min-height: 0; border: 0; background: transparent; color: inherit; }
+.ws-copro-composer .as-cc-body { min-height: 0; overflow-y: auto; }
+.ws-copro-composer .as-cc-input { flex: 0 0 auto; }
+.ws-copro-composer .as-cc-input-row { border-radius: 10px; }
+.ws-copro-composer input { color: inherit; }
+.ws-creative-open[aria-expanded="true"] { border-color: #9d7cf4; color: #d8c6ff; }
+@media (max-width: 820px) {
+ .ws-creative-dock-mount { left: 8px; right: 8px; width: auto; top: 50px; bottom: 45px; }
+ .ws-creative-open { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+}
+
+.ws-copro-scene-controls { border: 1px solid #ffffff24; padding: 8px; border-radius: 8px; margin: 8px 0; background: #ffffff08; }
+.ws-copro-scene-controls span { font-size: 11px; }

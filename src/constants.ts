@@ -1022,6 +1022,16 @@ export const SCENERY_PROP_OPTIONS: Array<{
   label: string;
   hint: string;
 }> = [
+  { type: 'cube', label: 'Cube', hint: 'Editable box primitive' },
+  { type: 'sphere', label: 'Sphere', hint: 'UV sphere with smooth shading' },
+  { type: 'cylinder', label: 'Cylinder', hint: 'Round-sided solid' },
+  { type: 'cone', label: 'Cone', hint: 'Tapered 3D solid' },
+  { type: 'plane', label: 'Plane', hint: 'Flat surface primitive' },
+  { type: 'torus', label: 'Torus', hint: '3D ring' },
+  { type: 'pyramid', label: 'Pyramid', hint: 'Four-sided tapered solid' },
+  { type: 'icosahedron', label: 'Icosahedron', hint: '20-faced solid' },
+  { type: 'dodecahedron', label: 'Dodecahedron', hint: '12-faced solid' },
+  { type: 'torus-knot', label: 'Torus Knot', hint: 'Twisted ring geometry' },
   { type: 'pine', label: 'Cypress Pine', hint: 'Layered forest evergreen' },
   { type: 'boulders', label: 'Moss Boulders', hint: 'Sculpted stone cluster' },
   { type: 'lantern', label: 'Wayfinder Lamp', hint: 'Warm trail lantern post' },
